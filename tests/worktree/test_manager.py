@@ -269,3 +269,97 @@ def test_cleanup_restarts_after_archival_before_removal(
     assert final.archive_root is not None
     assert Path(final.archive_root).is_dir()
     assert not root.exists()
+
+
+def test_keyed_routing_v2_round_trip_and_legacy_v1_stays_plain(tmp_path: Path):
+    import hashlib
+    import json
+
+    from lean_weave.worktree.registry import (
+        ROUTING_VERSION_KEYED,
+        build_record,
+        write_routing,
+    )
+
+    origin = _init_repo(tmp_path / "origin")
+    manager = WorktreeManager(origin)
+
+    legacy = manager.create()
+    assert legacy.record.version == 1
+    assert legacy.record.submission_digest is None
+    encoded = json.loads(
+        (manager.source.common_dir / "lean-weave" / "features" / f"{legacy.feature_id}.json").read_text()
+    )
+    assert "submission_digest" not in encoded
+
+    digest = hashlib.sha256(b"request").hexdigest()
+    feature_id = "api-" + hashlib.sha256(b"key").hexdigest()
+    record = build_record(
+        feature_id=feature_id,
+        ownership=Ownership.MANAGED,
+        phase=ProvisioningPhase.RESERVED,
+        source_root=manager.source.root,
+        source_common_dir=manager.source.common_dir,
+        source_head=manager.source.head,
+        worktree_root=origin.parent / "pending" / feature_id,
+        worktree_git_dir=origin.parent / "pending" / feature_id,
+        worktree_common_dir=manager.source.common_dir,
+        branch=f"feature/{feature_id}",
+        base_commit=manager.source.head,
+        version=ROUTING_VERSION_KEYED,
+        submission_digest=digest,
+    )
+    write_routing(manager.source.common_dir, record)
+    loaded = read_routing(manager.source.common_dir, feature_id)
+    assert loaded.version == ROUTING_VERSION_KEYED
+    assert loaded.submission_digest == digest
+    encoded = json.loads(
+        (manager.source.common_dir / "lean-weave" / "features" / f"{feature_id}.json").read_text()
+    )
+    assert encoded["version"] == ROUTING_VERSION_KEYED
+    assert encoded["submission_digest"] == digest
+
+    # Mixed-version lookup keeps both readers working.
+    assert read_routing(manager.source.common_dir, legacy.feature_id).version == 1
+
+
+def test_keyed_create_preserves_digest_across_provisioning(tmp_path: Path):
+    import hashlib
+    import json
+
+    origin = _init_repo(tmp_path / "origin")
+    manager = WorktreeManager(origin)
+    digest = hashlib.sha256(b"request").hexdigest()
+    feature_id = "api-" + hashlib.sha256(b"key").hexdigest()
+
+    admission = manager.create_keyed(feature_id, digest)
+    assert admission.duplicate is False
+    assert admission.provisioned is not None
+    assert admission.record.phase == ProvisioningPhase.READY
+    assert admission.record.version == 2
+    assert admission.record.submission_digest == digest
+    path = manager.source.common_dir / "lean-weave" / "features" / f"{feature_id}.json"
+    encoded = json.loads(path.read_text())
+    assert encoded["submission_digest"] == digest
+    assert encoded["version"] == 2
+
+    again = manager.create_keyed(feature_id, digest)
+    assert again.duplicate is True
+    assert again.record.submission_digest == digest
+    with pytest.raises(WorktreeConflict, match="idempotency_conflict"):
+        manager.create_keyed(feature_id, hashlib.sha256(b"other").hexdigest())
+
+
+def test_scoped_lookup_rejects_sibling_checkout_and_foreign_route(tmp_path: Path):
+    origin = _init_repo(tmp_path / "origin")
+    manager = WorktreeManager(origin)
+    provisioned = manager.create()
+
+    sibling = tmp_path / "sibling"
+    _run(origin, "worktree", "add", "-q", "-b", "sibling", str(sibling))
+    sibling_manager = WorktreeManager(sibling, scoped=True)
+    with pytest.raises(WorktreeError, match="routing_foreign"):
+        sibling_manager.lookup_scoped(provisioned.feature_id)
+
+    scoped = WorktreeManager(origin, scoped=True)
+    assert scoped.lookup_scoped(provisioned.feature_id).feature_id == provisioned.feature_id

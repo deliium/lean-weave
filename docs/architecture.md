@@ -309,6 +309,7 @@ No MCP, ACP, Docker orchestration, background workers, multi-agent routers, or n
 
 - [Getting Started](getting-started.md) — install and verify
 - [CLI Reference](cli.md) — commands, context preview, configuration
+- [Integration API](integration-api.md) — scoped Python service over the same session
 - [Standalone code tools](code-tools.md) — reads, patches, checks, Git metadata
 - [Token budget principles](../.ai-factory/references/v1-01-token-budget-principles.md) — ContextProvider rules
 - [MVP 1 acceptance criteria](../.ai-factory/references/v1-01-mvp1-acceptance-criteria.md) — architecture gate checklist

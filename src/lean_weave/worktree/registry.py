@@ -13,6 +13,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import stat
 import uuid
 from collections.abc import Iterator
@@ -22,7 +23,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from lean_weave.errors import (
     WorktreeBusy,
@@ -31,14 +32,24 @@ from lean_weave.errors import (
     WorktreeStale,
 )
 from lean_weave.logging_setup import get_logger
+from lean_weave.scoped_fs import (
+    MissingPath,
+    UnsafePath,
+    directory_chain,
+    read_regular_file,
+)
 from lean_weave.workflow.state import normalize_feature_id
 
 log = get_logger("worktree.registry")
 
 ROUTING_VERSION = 1
+ROUTING_VERSION_KEYED = 2
+SUPPORTED_ROUTING_VERSIONS = frozenset({ROUTING_VERSION, ROUTING_VERSION_KEYED})
 ROUTING_DIRNAME = "lean-weave"
 MAX_ROUTING_BYTES = 16_384
 DEFAULT_STATE_DIR = ".lean-weave"
+_KEYED_PREFIX = "api-"
+_SUBMISSION_DIGEST = re.compile(r"^[0-9a-f]{64}$")
 
 
 class Ownership(str, Enum):
@@ -75,8 +86,29 @@ class RoutingRecord(_RoutingModel):
     base_commit: str
     state_dir: str = DEFAULT_STATE_DIR
     archive_root: str | None = None
+    # Keyed integration admissions only (routing v2). Never a raw key or text.
+    submission_digest: str | None = None
     created_at: str
     updated_at: str
+
+    @model_validator(mode="after")
+    def validate_version_shape(self) -> "RoutingRecord":
+        if self.version not in SUPPORTED_ROUTING_VERSIONS:
+            raise ValueError("unsupported routing version")
+        if self.version == ROUTING_VERSION:
+            if self.submission_digest is not None:
+                raise ValueError("submission digest requires routing v2")
+            return self
+        if self.submission_digest is None or _SUBMISSION_DIGEST.fullmatch(
+            self.submission_digest
+        ) is None:
+            raise ValueError("routing v2 requires a submission digest")
+        if self.ownership is not Ownership.MANAGED:
+            raise ValueError("routing v2 requires managed ownership")
+        if not self.feature_id.startswith(_KEYED_PREFIX):
+            raise ValueError("routing v2 requires a reserved keyed feature id")
+        return self
+
 
 
 @dataclass(frozen=True)
@@ -192,8 +224,12 @@ def exclusive_lease(lock_path: Path) -> Iterator[None]:
 
 
 def _encode(record: RoutingRecord) -> bytes:
+    payload = record.model_dump(mode="json")
+    if record.version == ROUTING_VERSION:
+        # Legacy v1 records must not carry the v2-only field at all.
+        payload.pop("submission_digest", None)
     text = json.dumps(
-        record.model_dump(mode="json"),
+        payload,
         sort_keys=True,
         ensure_ascii=False,
         separators=(",", ":"),
@@ -202,6 +238,21 @@ def _encode(record: RoutingRecord) -> bytes:
     if len(data) > MAX_ROUTING_BYTES:
         raise WorktreeError("routing_too_large")
     return data
+
+
+def _sync_directory(path: Path) -> bool:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except (OSError, AttributeError):
+        return False
+    try:
+        os.fsync(fd)
+    except OSError:
+        return False
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    return True
 
 
 def write_routing(common_dir: Path, record: RoutingRecord) -> None:
@@ -237,6 +288,11 @@ def write_routing(common_dir: Path, record: RoutingRecord) -> None:
         with contextlib.suppress(OSError):
             os.unlink(temp)
         raise WorktreeError("routing_write_failed") from exc
+    durable = _sync_directory(path.parent)
+    durable = _sync_directory(routing_root(common_dir)) and durable
+    durable = _sync_directory(common_dir) and durable
+    if not durable:
+        raise WorktreeError("routing_durability_uncertain")
     log.debug(
         "[Worktree.registry] op=write feature=%s phase=%s",
         record.feature_id,
@@ -267,6 +323,26 @@ def read_routing(common_dir: Path, feature_id: str) -> RoutingRecord:
         os.close(fd)
     if len(data) > MAX_ROUTING_BYTES:
         raise WorktreeError("routing_too_large")
+    return _decode_routing(feature_id, data)
+
+
+def read_routing_scoped(common_dir: Path, feature_id: str) -> RoutingRecord:
+    """Read one routing record without following links below the common dir."""
+
+    safe = normalize_feature_id(feature_id)
+    try:
+        with directory_chain(common_dir, (ROUTING_DIRNAME, "features")) as dir_fd:
+            data = read_regular_file(
+                dir_fd, f"{safe}.json", max_bytes=MAX_ROUTING_BYTES
+            )
+    except MissingPath:
+        raise WorktreeError("routing_missing") from None
+    except UnsafePath:
+        raise WorktreeError("routing_corrupt") from None
+    return _decode_routing(safe, data)
+
+
+def _decode_routing(feature_id: str, data: bytes) -> RoutingRecord:
     try:
         payload: Any = json.loads(data.decode("utf-8"))
         record = RoutingRecord.model_validate(payload)
@@ -274,7 +350,7 @@ def read_routing(common_dir: Path, feature_id: str) -> RoutingRecord:
         raise WorktreeError("routing_corrupt") from exc
     if record.feature_id != normalize_feature_id(feature_id):
         raise WorktreeError("routing_corrupt")
-    if record.version != ROUTING_VERSION:
+    if record.version not in SUPPORTED_ROUTING_VERSIONS:
         raise WorktreeError("routing_unsupported")
     return record
 
@@ -320,6 +396,8 @@ def publish_cancel_marker(common_dir: Path, feature_id: str, *, worktree_root: s
         finally:
             os.close(fd)
         os.replace(temp, path)
+        if not _sync_directory(path.parent):
+            raise WorktreeError("cancel_marker_failed")
     except OSError as exc:
         with contextlib.suppress(OSError):
             os.unlink(temp)
@@ -340,6 +418,39 @@ def read_cancel_marker(common_dir: Path, feature_id: str) -> dict[str, str] | No
             raise WorktreeError("cancel_marker_corrupt")
         return {str(key): str(value) for key, value in payload.items()}
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        raise WorktreeError("cancel_marker_corrupt") from exc
+
+
+def read_cancel_marker_scoped(
+    common_dir: Path,
+    feature_id: str,
+    *,
+    expected_worktree_root: Path,
+) -> dict[str, str] | None:
+    """Read a validated cancel marker without following links."""
+
+    safe = normalize_feature_id(feature_id)
+    try:
+        with directory_chain(common_dir, (ROUTING_DIRNAME, "cancel")) as dir_fd:
+            data = read_regular_file(
+                dir_fd, f"{safe}.json", max_bytes=MAX_ROUTING_BYTES
+            )
+    except MissingPath:
+        return None
+    except UnsafePath:
+        raise WorktreeError("cancel_marker_corrupt") from None
+    try:
+        payload = json.loads(data.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise WorktreeError("cancel_marker_corrupt")
+        if payload.get("version") != 1:
+            raise WorktreeError("cancel_marker_corrupt")
+        if payload.get("feature_id") != safe:
+            raise WorktreeError("cancel_marker_corrupt")
+        if payload.get("worktree_root") != str(Path(expected_worktree_root).resolve()):
+            raise WorktreeError("cancel_marker_corrupt")
+        return {str(key): str(value) for key, value in payload.items()}
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
         raise WorktreeError("cancel_marker_corrupt") from exc
 
 
@@ -403,9 +514,12 @@ def build_record(
     base_commit: str,
     state_dir: str = DEFAULT_STATE_DIR,
     archive_root: Path | None = None,
+    version: int = ROUTING_VERSION,
+    submission_digest: str | None = None,
 ) -> RoutingRecord:
     now = _now()
     return RoutingRecord(
+        version=version,
         feature_id=normalize_feature_id(feature_id),
         ownership=ownership,
         phase=phase,
@@ -419,6 +533,7 @@ def build_record(
         base_commit=base_commit,
         state_dir=state_dir,
         archive_root=str(archive_root.resolve()) if archive_root is not None else None,
+        submission_digest=submission_digest,
         created_at=now,
         updated_at=now,
     )

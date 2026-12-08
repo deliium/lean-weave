@@ -10,6 +10,7 @@ Token-efficient AI coding pipeline that automates feature development with struc
 - **Context retrieval:** deterministic, LLM-free `context/` package — bounded repository inventory with `pathspec` ignore semantics, AST symbols/imports, literal search (`rg` stdin with Python fallback), optional preview Git recency, lexicographic ranking, provenance, progressive expansion, and prompt budgets.
 - **Code tools:** standalone `executor/` and `verify/` APIs for bounded reads, exact single-file patches, approved checks, and read-only Git path/status inspection. YAML does not authorize writes or spawns; the workflow binds them through a caller approval snapshot, with no tool CLI.
 - **Workflow:** minimal deterministic `workflow/` orchestrator (plan → implement → verify → bounded retry) with contained atomic checkpoints under `.lean-weave/workflow/`, typed results, plan policy, bounded tool loops, and per-scope token/call budgets. Public CLI wiring via `workflow/session.py` and `worktree/` isolation (`wl feature` / resume / status / cancel / result).
+- **Integration API (V3):** `integration/` exposes a versioned, client-neutral synchronous Python service over `FeatureSession` with host-issued workspace scope, idempotent keyed starts, bounded status/result/diff projections, strict single-use review decisions, resume/cancel, and fixed stable errors. No second orchestrator, store, ledger, provider loop, MCP/ACP, or durable jobs.
 - **Code index (V2):** optional disposable SQLite cache under `${XDG_CACHE_HOME:-~/.cache}/lean-weave/code-index/<checkout-key>/`; strict descriptor-relative admission, AST fact extraction, content-hash incremental reconcile, checked lookup, and per-checkout isolation. Explicit offline commands `wl index build/update/status/clear`; no LLM calls, no prompt authority, no writes into the checkout.
 - **Repository map (V2):** `repository_map/` builds an in-memory static import graph from a checked index generation; budgeted `wl map show|module|dependencies|references` and optional `wl context build --indexed-map`. No LLM, no automatic index maintenance, no workflow orchestrator changes.
 - **Task-aware retrieval (V2):** `context/retriever.py` ranks admitted files/definitions with hybrid signals; opt-in `wl context rank|explain|search --task-aware` and `DeterministicContextProvider.retrieve`. Stage builds unchanged; evaluation via `python -m benchmarks.retrieval`.
@@ -31,5 +32,5 @@ No MCP, ACP, Docker orchestration, background workers, or multi-agent architectu
 
 - Architecture: `.ai-factory/ARCHITECTURE.md`
 - Plan: `.ai-factory/plans/v1-01-architecture.md`
-- Human docs: `docs/getting-started.md`, `docs/architecture.md`, `docs/code-index.md`, `docs/context-retrieval.md`, `docs/context-packing.md`
+- Human docs: `docs/getting-started.md`, `docs/architecture.md`, `docs/code-index.md`, `docs/context-retrieval.md`, `docs/context-packing.md`, `docs/integration-api.md`
 - Roadmap: `.ai-factory/ROADMAP.md`

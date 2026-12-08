@@ -155,8 +155,31 @@ class StateCorrupt(StateError):
     """Persisted workflow state is malformed, incompatible, or out of bounds."""
 
 
+class StateMissing(StateError):
+    """No durable checkpoint exists for the requested feature."""
+
+
 class WorkflowError(LeanWeaveError):
     """Safe workflow failure. Messages carry stable codes, never payloads."""
+
+
+_REVIEW_REFUSAL_CATEGORIES = frozenset(
+    {"approval_conflict", "review_unavailable", "inspection_required"}
+)
+
+
+class ReviewRefusal(WorkflowError):
+    """Internal typed refusal for a strict review decision.
+
+    The message carries only a fixed category; no token, digest, plan text, or
+    raw validation text may appear.
+    """
+
+    def __init__(self, category: str) -> None:
+        self.category = (
+            category if category in _REVIEW_REFUSAL_CATEGORIES else "approval_conflict"
+        )
+        super().__init__(self.category)
 
 
 class InvalidTransition(WorkflowError):

@@ -10,18 +10,20 @@ import hashlib
 import json
 import os
 import stat
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 import pathspec
 
-from lean_weave.app import AppContext, create_llm_provider, create_orchestrator
+from lean_weave import app as app_module
+from lean_weave.app import AppContext, create_orchestrator
 from lean_weave.config import AppConfig, load_config
 from lean_weave.errors import (
     ConfigError,
     LeanWeaveError,
+    StateMissing,
     WorktreeError,
 )
 from lean_weave.executor.approval import ToolApproval, approve_tools
@@ -47,12 +49,17 @@ from lean_weave.worktree.registry import (
     clear_cancel_marker,
     list_routing_ids,
     read_cancel_marker,
+    read_cancel_marker_scoped,
     read_routing,
 )
 
 log = get_logger("workflow.session")
 
 MAX_ENUMERATED_WRITES = 4096
+
+
+class KeyedStartDuplicate(LeanWeaveError):
+    """A cooperating caller already admitted this keyed start."""
 
 
 @dataclass(frozen=True)
@@ -104,11 +111,15 @@ class FeatureSession:
         transport: Any | None = None,
         api_key: str | None = None,
         post_settlement_policy: Any | None = None,
+        keyed_feature_id: str | None = None,
+        submission_digest: str | None = None,
     ) -> FeatureView:
         if not description.strip():
             raise ConfigError("feature_description_required")
         if mode not in {"auto", "review"}:
             raise ConfigError("invalid_execution_mode")
+        if (keyed_feature_id is None) != (submission_digest is None):
+            raise ConfigError("invalid_keyed_start")
         exec_mode = ExecutionMode.AUTO if mode == "auto" else ExecutionMode.REVIEW
         loaded = self._load_operator_config(config_path)
         manager = WorktreeManager(
@@ -116,7 +127,16 @@ class FeatureSession:
             state_dir=loaded.config.workflow.state_dir,
         )
         self._manager = manager
-        if adopt_worktree is not None:
+        keyed = keyed_feature_id is not None
+        if keyed:
+            admission = manager.create_keyed(keyed_feature_id, submission_digest or "")
+            if admission.duplicate:
+                log.info("[Session.start] outcome=duplicate")
+                raise KeyedStartDuplicate("duplicate_keyed_start")
+            provisioned = admission.provisioned
+            if provisioned is None:
+                raise WorktreeError("provision_failed")
+        elif adopt_worktree is not None:
             provisioned = manager.adopt(adopt_worktree)
         else:
             provisioned = manager.create()
@@ -148,50 +168,60 @@ class FeatureSession:
                 state_store=store,
                 metrics_collector=journal,
             )
-            if (
-                self._llm_provider is None
-                and (transport is not None or post_settlement_policy is not None)
-            ):
-                context.llm_provider = create_llm_provider(
-                    context,
-                    journal=journal,
-                    transport=transport,
-                    api_key=api_key or ("sk-offline-test" if transport is not None else None),
-                    post_settlement_policy=post_settlement_policy,
-                )
-            common = manager.source.common_dir
-
-            def cancel_check() -> bool:
-                return read_cancel_marker(common, feature_id) is not None
-
-            orchestrator = create_orchestrator(
+            owned = self._attach_owned_provider(
                 context,
-                approval=approval,
-                backend=self._backend,
-                check_ids=selected_checks,
-                plan_policy=policy,
-                journal=journal,
-                workspace_root=worktree,
-                orchestrator_kwargs={
-                    "mode": exec_mode,
-                    "pinned_head": provisioned.identity.head,
-                    "baseline_fingerprint": baseline_callback,
-                    "binding_extra": lambda: {
-                        "ownership": provisioned.record.ownership.value,
-                        "branch": provisioned.record.branch,
-                        "worktree": str(worktree),
-                        "authority": authority,
-                    },
-                    "cancel_check": cancel_check,
-                    "authority_digest": authority,
-                },
+                journal,
+                transport=transport,
+                api_key=api_key or ("sk-offline-test" if transport is not None else None),
+                post_settlement_policy=post_settlement_policy,
             )
-            assert isinstance(orchestrator, MinimalWorkflowOrchestrator)
-            with manager.lease(feature_id):
-                state = orchestrator.run_feature(feature_id, description.strip())
-                workflow = orchestrator.result(feature_id)
-                if workflow.status is WorkflowStatus.CANCELLED:
-                    manager.consume_cancel_marker(feature_id)
+            try:
+                common = manager.source.common_dir
+
+                def cancel_check() -> bool:
+                    if keyed:
+                        return (
+                            read_cancel_marker_scoped(
+                                common,
+                                feature_id,
+                                expected_worktree_root=worktree,
+                            )
+                            is not None
+                        )
+                    return read_cancel_marker(common, feature_id) is not None
+
+                orchestrator = create_orchestrator(
+                    context,
+                    approval=approval,
+                    backend=self._backend,
+                    check_ids=selected_checks,
+                    plan_policy=policy,
+                    journal=journal,
+                    workspace_root=worktree,
+                    orchestrator_kwargs={
+                        "mode": exec_mode,
+                        "pinned_head": provisioned.identity.head,
+                        "baseline_fingerprint": baseline_callback,
+                        "binding_extra": lambda: {
+                            "ownership": provisioned.record.ownership.value,
+                            "branch": provisioned.record.branch,
+                            "worktree": str(worktree),
+                            "authority": authority,
+                        },
+                        "cancel_check": cancel_check,
+                        "authority_digest": authority,
+                    },
+                )
+                assert isinstance(orchestrator, MinimalWorkflowOrchestrator)
+                with manager.lease(feature_id):
+                    if keyed:
+                        manager.revalidate_scoped(feature_id)
+                    state = orchestrator.run_feature(feature_id, description.strip())
+                    workflow = orchestrator.result(feature_id)
+                    if workflow.status is WorkflowStatus.CANCELLED:
+                        manager.consume_cancel_marker(feature_id)
+            finally:
+                self._close_owned(owned)
             return self._view_from_state(
                 feature_id,
                 state,
@@ -209,113 +239,122 @@ class FeatureSession:
         config_path: Path | None = None,
         approve_token: str | None = None,
         check_ids: Sequence[str] | None = None,
+        expected_plan_digest: str | None = None,
+        strict_guard: Callable[[Any, Any], None] | None = None,
     ) -> FeatureView:
         safe = normalize_feature_id(feature_id)
-        record = self._manager.lookup(safe)
-        if record.phase != ProvisioningPhase.READY:
-            if record.phase in {
+        initial = self._manager.lookup(safe)
+        if initial.phase != ProvisioningPhase.READY:
+            if initial.phase in {
                 ProvisioningPhase.ARCHIVED,
                 ProvisioningPhase.TOMBSTONE,
             }:
                 return self._read_only_view(safe)
             raise WorktreeError("feature_not_ready")
-        provisioned = self._manager.revalidate(safe)
-        record = provisioned.record
-        worktree = provisioned.identity.root
-        # Terminal / inspection-only resume without config.
-        store = JsonCheckpointStore(worktree, state_dir=record.state_dir)
-        try:
-            envelope = store.load_checkpoint(safe)
-        except LeanWeaveError:
-            raise WorktreeError("checkpoint_missing") from None
-        if envelope.state.stage in {Stage.DONE, Stage.FAILED}:
-            self._clear_stale_marker(safe)
+        common = self._manager.source.common_dir
+        with self._manager.lease(safe) as current:
+            provisioned = self._manager.revalidate_locked(current)
+            record = provisioned.record
+            worktree = provisioned.identity.root
+            # Terminal / inspection-only resume without config.
+            store = JsonCheckpointStore(worktree, state_dir=record.state_dir)
+            try:
+                envelope = store.load_checkpoint(safe)
+            except StateMissing:
+                raise WorktreeError("checkpoint_missing") from None
+            except LeanWeaveError:
+                raise WorktreeError("checkpoint_missing") from None
+            if strict_guard is not None:
+                strict_guard(envelope.state, envelope.control)
+            if envelope.state.stage in {Stage.DONE, Stage.FAILED}:
+                if read_cancel_marker(common, safe) is not None:
+                    clear_cancel_marker(common, safe)
+                return self._view_from_state(
+                    safe,
+                    envelope.state,
+                    project_result(envelope.state, envelope.control),
+                    config_path=config_path,
+                )
+            if read_cancel_marker(common, safe) is not None:
+                # A durable cancel wins over a new dispatch when the owner is idle.
+                return self._finalize_cancelled_locked(current)
+            if config_path is None:
+                raise ConfigError("operator_config_required")
+            loaded = self._load_operator_config(config_path, worktree=worktree)
+            if loaded.config.workflow.state_dir != record.state_dir:
+                log.warning(
+                    "[Session.resume] feature=%s outcome=state_dir_drift",
+                    safe,
+                )
+                raise ConfigError("state_dir_drift")
+            approval = self._build_approval(worktree, loaded.config, config_path)
+            selected_checks = self._select_checks(approval, check_ids)
+            policy = PlanPolicy(
+                approved_paths=frozenset(approval.write_allow),
+                approved_check_ids=frozenset(selected_checks),
+            )
+            authority = self._authority_digest(
+                loaded.config, approval, selected_checks
+            )
+            # Recompute the live fingerprint at acceptance time. Reusing the saved
+            # value would make every post-pause edit silently acceptable.
+            baseline = self._fingerprint(worktree, approval.write_allow)
+            # Journal must follow the frozen routing state_dir, never a drifted config.
+            journal = JsonlMetricsCollector((worktree / record.state_dir).resolve())
+            context = AppContext(
+                config=loaded.config,
+                config_source=loaded.source,
+                llm_provider=self._llm_provider,
+                state_store=store,
+                metrics_collector=journal,
+            )
+            owned = self._attach_owned_provider(context, journal)
+            try:
+                def cancel_check() -> bool:
+                    return read_cancel_marker(common, safe) is not None
+
+                orchestrator = create_orchestrator(
+                    context,
+                    approval=approval,
+                    backend=self._backend,
+                    check_ids=selected_checks,
+                    plan_policy=policy,
+                    journal=journal,
+                    workspace_root=worktree,
+                    orchestrator_kwargs={
+                        "mode": envelope.control.mode,
+                        "pinned_head": record.base_commit,
+                        "baseline_fingerprint": lambda: self._fingerprint(
+                            worktree, approval.write_allow
+                        ),
+                        "binding_extra": lambda: {
+                            "ownership": record.ownership.value,
+                            "branch": record.branch,
+                            "worktree": str(worktree),
+                            "authority": authority,
+                        },
+                        "cancel_check": cancel_check,
+                        "authority_digest": authority,
+                    },
+                )
+                assert isinstance(orchestrator, MinimalWorkflowOrchestrator)
+                decision = None
+                if approve_token is not None:
+                    decision = {"kind": "approve_review", "token": approve_token}
+                    if expected_plan_digest is not None:
+                        decision["expected_plan_digest"] = expected_plan_digest
+                state = orchestrator.resume(safe, decision)
+                workflow = orchestrator.result(safe)
+                if workflow.status is WorkflowStatus.CANCELLED:
+                    self._manager.consume_cancel_marker(safe)
+            finally:
+                self._close_owned(owned)
             return self._view_from_state(
                 safe,
-                envelope.state,
-                project_result(envelope.state, envelope.control),
+                state,
+                workflow,
                 config_path=config_path,
             )
-        if read_cancel_marker(self._manager.source.common_dir, safe) is not None:
-            # A durable cancel wins over a new dispatch when the owner is idle.
-            return self._finalize_idle_cancel(safe)
-        if config_path is None:
-            raise ConfigError("operator_config_required")
-        loaded = self._load_operator_config(config_path, worktree=worktree)
-        if loaded.config.workflow.state_dir != record.state_dir:
-            log.warning(
-                "[Session.resume] feature=%s outcome=state_dir_drift",
-                safe,
-            )
-            raise ConfigError("state_dir_drift")
-        approval = self._build_approval(worktree, loaded.config, config_path)
-        selected_checks = self._select_checks(approval, check_ids)
-        policy = PlanPolicy(
-            approved_paths=frozenset(approval.write_allow),
-            approved_check_ids=frozenset(selected_checks),
-        )
-        authority = self._authority_digest(
-            loaded.config, approval, selected_checks
-        )
-        # Recompute the live fingerprint at acceptance time. Reusing the saved
-        # value would make every post-pause edit silently acceptable.
-        baseline = self._fingerprint(worktree, approval.write_allow)
-        # Journal must follow the frozen routing state_dir, never a drifted config.
-        journal = JsonlMetricsCollector((worktree / record.state_dir).resolve())
-        context = AppContext(
-            config=loaded.config,
-            config_source=loaded.source,
-            llm_provider=self._llm_provider,
-            state_store=store,
-            metrics_collector=journal,
-        )
-        common = self._manager.source.common_dir
-
-        def cancel_check() -> bool:
-            return read_cancel_marker(common, safe) is not None
-
-        orchestrator = create_orchestrator(
-            context,
-            approval=approval,
-            backend=self._backend,
-            check_ids=selected_checks,
-            plan_policy=policy,
-            journal=journal,
-            workspace_root=worktree,
-            orchestrator_kwargs={
-                "mode": envelope.control.mode,
-                "pinned_head": record.base_commit,
-                "baseline_fingerprint": lambda: self._fingerprint(
-                    worktree, approval.write_allow
-                ),
-                "binding_extra": lambda: {
-                    "ownership": record.ownership.value,
-                    "branch": record.branch,
-                    "worktree": str(worktree),
-                    "authority": authority,
-                },
-                "cancel_check": cancel_check,
-                "authority_digest": authority,
-            },
-        )
-        assert isinstance(orchestrator, MinimalWorkflowOrchestrator)
-        decision = None
-        if approve_token is not None:
-            decision = {"kind": "approve_review", "token": approve_token}
-        with self._manager.lease(safe):
-            current = read_routing(self._manager.source.common_dir, safe)
-            if read_cancel_marker(self._manager.source.common_dir, safe) is not None:
-                return self._finalize_cancelled_locked(current)
-            state = orchestrator.resume(safe, decision)
-            workflow = orchestrator.result(safe)
-            if workflow.status is WorkflowStatus.CANCELLED:
-                self._manager.consume_cancel_marker(safe)
-        return self._view_from_state(
-            safe,
-            state,
-            workflow,
-            config_path=config_path,
-        )
 
     def status(self, feature_id: str) -> FeatureView:
         return self._read_only_view(feature_id)
@@ -400,6 +439,29 @@ class FeatureSession:
 
     def cancel(self, feature_id: str) -> FeatureView:
         safe = normalize_feature_id(feature_id)
+        record = self._manager.lookup(safe)
+        if record.phase in {
+            ProvisioningPhase.TOMBSTONE,
+            ProvisioningPhase.ARCHIVED,
+            ProvisioningPhase.FAILED,
+        }:
+            return self._read_only_view(safe)
+        if record.phase in {
+            ProvisioningPhase.RESERVED,
+            ProvisioningPhase.PROVISIONING,
+        }:
+            self._manager.publish_cancel_scoped(safe)
+            return self._read_only_view(safe)
+        try:
+            JsonCheckpointStore(
+                Path(record.worktree_root), state_dir=record.state_dir
+            ).load_checkpoint(safe)
+        except StateMissing:
+            # Admitted but never checkpointed: leave a durable intent marker.
+            self._manager.publish_cancel_scoped(safe)
+            return self._read_only_view(safe)
+        except LeanWeaveError:
+            raise WorktreeError("cancel_requires_inspection") from None
         outcome = self._manager.request_cancel(safe)
         if outcome == "idle":
             # Idle: finalize under lease without provider construction.
@@ -420,8 +482,11 @@ class FeatureSession:
         store = JsonCheckpointStore(Path(record.worktree_root), state_dir=record.state_dir)
         try:
             envelope = store.load_checkpoint(safe)
-        except LeanWeaveError:
+        except StateMissing:
+            self._manager.publish_cancel_scoped(safe)
             return self._read_only_view(safe)
+        except LeanWeaveError:
+            raise WorktreeError("cancel_requires_inspection") from None
         if envelope.state.stage in {Stage.DONE, Stage.FAILED}:
             clear_cancel_marker(self._manager.source.common_dir, safe)
             return self._view_from_state(
@@ -429,7 +494,15 @@ class FeatureSession:
                 envelope.state,
                 project_result(envelope.state, envelope.control),
             )
-        if envelope.control.pending_effect is not None:
+        if any(
+            getattr(envelope.control, name, None) is not None
+            for name in (
+                "pending_effect",
+                "applied_effect",
+                "inflight_stage",
+                "open_attempt",
+            )
+        ):
             raise WorktreeError("cancel_requires_inspection")
         envelope.state.stage = Stage.FAILED
         envelope.control.terminal_status = WorkflowStatus.CANCELLED
@@ -690,6 +763,42 @@ class FeatureSession:
         if state is not None and state.stage is Stage.INTERRUPTED:
             return "resume"
         return "status"
+
+    def _attach_owned_provider(
+        self,
+        context: AppContext,
+        journal: Any,
+        *,
+        transport: Any | None = None,
+        api_key: str | None = None,
+        post_settlement_policy: Any | None = None,
+    ) -> Any | None:
+        """Create and attach a provider only when the caller injected none."""
+
+        if self._llm_provider is not None:
+            return None
+        options: dict[str, Any] = {"journal": journal}
+        if transport is not None:
+            options["transport"] = transport
+        if api_key is not None:
+            options["api_key"] = api_key
+        if post_settlement_policy is not None:
+            options["post_settlement_policy"] = post_settlement_policy
+        provider = app_module.create_llm_provider(context, **options)
+        context.llm_provider = provider
+        return provider
+
+    @staticmethod
+    def _close_owned(provider: Any | None) -> None:
+        if provider is None:
+            return
+        close = getattr(provider, "close", None)
+        if not callable(close):
+            return
+        try:
+            close()
+        except Exception:
+            log.warning("[Session.provider] outcome=close_failed")
 
     def _load_operator_config(self, config_path: Path, *, worktree: Path | None = None):
         resolved = self._validate_operator_config_path(config_path, worktree=worktree)

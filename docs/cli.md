@@ -448,6 +448,7 @@ validation tools, not the product runner. See [MVP 1 readiness](mvp1-readiness.m
 
 - [Getting Started](getting-started.md) — installation and offline test environments
 - [Architecture](architecture.md) — component boundaries and decisions
+- [Integration API](integration-api.md) — client-neutral Python service over the same session
 - [Benchmarks](benchmarks.md) — fixture corpus and token baseline tooling
 - [Context cache](context-cache.md) — opt-in cache commands and recovery
 - [MVP 1 readiness](mvp1-readiness.md) — offline/live/safety verdicts

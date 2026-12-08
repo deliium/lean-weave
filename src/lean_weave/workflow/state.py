@@ -24,8 +24,14 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from lean_weave.errors import StateConflict, StateCorrupt, StateError
+from lean_weave.errors import StateConflict, StateCorrupt, StateError, StateMissing
 from lean_weave.logging_setup import get_logger
+from lean_weave.scoped_fs import (
+    MissingPath,
+    UnsafePath,
+    directory_chain,
+    read_regular_file,
+)
 from lean_weave.schemas import SCHEMA_VERSION, FeatureState
 from lean_weave.workflow.lifecycle import ContinuationCursor, ExecutionMode, ReviewGate
 from lean_weave.workflow.results import WorkflowStatus
@@ -336,7 +342,7 @@ class JsonCheckpointStore:
         if state_path.is_symlink():
             raise StateCorrupt("Checkpoint must not be a symlink")
         if not state_path.exists():
-            raise StateError("Checkpoint is missing")
+            raise StateMissing("Checkpoint is missing")
         try:
             fd = os.open(state_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         except OSError:
@@ -354,6 +360,25 @@ class JsonCheckpointStore:
             os.close(fd)
         if len(data) > self._max_bytes:
             raise StateCorrupt("Checkpoint exceeds the size bound")
+        return self._decode_bytes(feature_id, data)
+
+    def _read_scoped(self, feature_id: str) -> CheckpointEnvelope:
+        """Read one checkpoint without following links below the trusted root."""
+
+        safe = normalize_feature_id(feature_id)
+        parts = (*Path(self.state_dir).parts, "workflow")
+        try:
+            with directory_chain(self.root, parts) as dir_fd:
+                data = read_regular_file(
+                    dir_fd, f"{safe}.json", max_bytes=self._max_bytes
+                )
+        except MissingPath:
+            raise StateMissing("Checkpoint is missing") from None
+        except UnsafePath:
+            raise StateCorrupt("Checkpoint path is unsafe") from None
+        return self._decode_bytes(safe, data)
+
+    def _decode_bytes(self, feature_id: str, data: bytes) -> CheckpointEnvelope:
         try:
             payload = json.loads(data.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -524,6 +549,11 @@ class JsonCheckpointStore:
     # ------------------------------------------------------------------
     def load_checkpoint(self, feature_id: str) -> CheckpointEnvelope:
         return self._read(feature_id)
+
+    def load_checkpoint_scoped(self, feature_id: str) -> CheckpointEnvelope:
+        """Read a checkpoint with descriptor-relative scoped admission."""
+
+        return self._read_scoped(feature_id)
 
     def create_checkpoint(self, state: FeatureState, control: ControlRecord) -> CheckpointEnvelope:
         feature_id = normalize_feature_id(state.feature_id)

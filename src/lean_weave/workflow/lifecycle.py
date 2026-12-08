@@ -57,6 +57,9 @@ class ResumeDecision(_LifeModel):
 
     kind: Literal["approve_review"] = "approve_review"
     token: str = Field(min_length=8, max_length=128)
+    expected_plan_digest: str | None = Field(
+        default=None, pattern=r"^sha256:[0-9a-f]{64}$"
+    )
 
 
 BaselineFn = Callable[[], str]

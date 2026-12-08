@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import shutil
 import stat
 from dataclasses import dataclass
@@ -40,6 +41,7 @@ from lean_weave.worktree.git import (
 from lean_weave.worktree.registry import (
     Ownership,
     ProvisioningPhase,
+    ROUTING_VERSION_KEYED,
     RoutingRecord,
     assert_identity_match,
     build_record,
@@ -49,6 +51,7 @@ from lean_weave.worktree.registry import (
     new_feature_id,
     publish_cancel_marker,
     read_cancel_marker,
+    read_cancel_marker_scoped,
     read_routing,
     touch_phase,
     write_routing,
@@ -57,6 +60,7 @@ from lean_weave.worktree.registry import (
 log = get_logger("worktree.manager")
 
 _APP_STATE_FILE = "llm-usage.jsonl"
+_SUBMISSION_DIGEST = re.compile(r"^[0-9a-f]{64}$")
 
 
 @dataclass(frozen=True)
@@ -82,21 +86,101 @@ class ProvisionedWorktree:
     identity: GitIdentity
 
 
+@dataclass(frozen=True)
+class KeyedAdmission:
+    """Result of a keyed reservation: a winner or an existing replay."""
+
+    duplicate: bool
+    record: RoutingRecord
+    provisioned: ProvisionedWorktree | None
+
+
 class WorktreeManager:
     """Lifecycle controller bound to an invocation checkout."""
 
-    def __init__(self, source_cwd: Path, *, state_dir: str = registry.DEFAULT_STATE_DIR) -> None:
+    def __init__(
+        self,
+        source_cwd: Path,
+        *,
+        state_dir: str = registry.DEFAULT_STATE_DIR,
+        scoped: bool = False,
+    ) -> None:
         self._source = preflight_repository(source_cwd)
         self._state_dir = state_dir
         relative = Path(state_dir)
         if not state_dir.strip() or relative.is_absolute() or ".." in relative.parts:
             raise WorktreeError("invalid_state_dir")
-        registry.ensure_routing_layout(self._source.common_dir)
-        log.debug("[Worktree.manager] op=init ownership=source")
+        self._scoped = scoped
+        if not scoped:
+            registry.ensure_routing_layout(self._source.common_dir)
+        log.debug("[Worktree.manager] op=init ownership=source scoped=%s", scoped)
 
     @property
     def source(self) -> GitIdentity:
         return self._source
+
+    @property
+    def scoped(self) -> bool:
+        return self._scoped
+
+    def lookup_scoped(self, feature_id: str) -> RoutingRecord:
+        """Read one managed route strictly bound to this checkout.
+
+        Sibling worktrees share a Git common directory, so routing alone is not
+        authority. The recorded source, ownership, exact managed target, and
+        archive boundary must all match this bound checkout.
+        """
+
+        safe = normalize_feature_id(feature_id)
+        record = registry.read_routing_scoped(self._source.common_dir, safe)
+        self._validate_scoped_record(record)
+        log.debug("[Worktree.manager] op=lookup_scoped feature=%s", safe)
+        return record
+
+    def _validate_scoped_record(self, record: RoutingRecord) -> None:
+        try:
+            if Path(record.source_root).resolve() != self._source.root.resolve():
+                raise WorktreeError("routing_foreign")
+            if Path(record.source_common_dir).resolve() != self._source.common_dir.resolve():
+                raise WorktreeError("routing_foreign")
+        except (OSError, RuntimeError) as exc:
+            raise WorktreeError("routing_foreign") from exc
+        if record.ownership is not Ownership.MANAGED:
+            raise WorktreeError("routing_foreign")
+        expected = (
+            registry.worktree_parent(self._source.root, self._source.common_dir)
+            / record.feature_id
+        )
+        if Path(record.worktree_root) != expected:
+            raise WorktreeError("routing_foreign")
+        if Path(record.worktree_common_dir).resolve() != self._source.common_dir.resolve():
+            raise WorktreeError("routing_foreign")
+        if record.archive_root is not None:
+            expected_archive = registry.archive_parent(self._source.common_dir) / record.feature_id
+            if Path(record.archive_root) != expected_archive:
+                raise WorktreeError("routing_foreign")
+        self._refuse_symlink_below(expected.parent, expected)
+        if record.archive_root is not None:
+            self._refuse_symlink_below(
+                registry.archive_parent(self._source.common_dir),
+                Path(record.archive_root),
+            )
+
+    def _refuse_symlink_below(self, trusted: Path, target: Path) -> None:
+        try:
+            relative = target.relative_to(trusted)
+        except ValueError as exc:
+            raise WorktreeError("routing_foreign") from exc
+        current = trusted
+        try:
+            if current.is_symlink():
+                raise WorktreeError("routing_symlink")
+            for part in relative.parts:
+                current = current / part
+                if current.is_symlink():
+                    raise WorktreeError("routing_symlink")
+        except OSError as exc:
+            raise WorktreeError("routing_unreadable") from exc
 
     def create(self) -> ProvisionedWorktree:
         """Reserve a feature ID and provision a managed linked worktree."""
@@ -168,6 +252,139 @@ class WorktreeManager:
                 write_routing(common, ready)
                 log.info("[Worktree.manager] op=ready feature=%s", feature_id)
                 return ProvisionedWorktree(feature_id=feature_id, record=ready, identity=created)
+
+    def create_keyed(
+        self,
+        feature_id: str,
+        submission_digest: str,
+    ) -> KeyedAdmission:
+        """Reserve or replay one keyed integration admission.
+
+        The caller supplies a deterministic ``api-<hex>`` feature ID. The
+        existing allocation lease serializes competing callers; the first
+        winner provisioned here is the only one that may execute.
+        """
+
+        safe = normalize_feature_id(feature_id)
+        if _SUBMISSION_DIGEST.fullmatch(submission_digest or "") is None:
+            raise WorktreeError("invalid_submission_digest")
+        common = self._source.common_dir
+        with exclusive_lease(registry.allocation_lock_path(common)):
+            existing = self._keyed_existing(safe, submission_digest)
+            if existing is not None:
+                return existing
+            branch = f"feature/{safe}"
+            parent = registry.worktree_parent(self._source.root, common)
+            try:
+                parent.mkdir(parents=True, exist_ok=True)
+                os.chmod(parent, 0o700)
+            except OSError as exc:
+                raise WorktreeError("worktree_parent_unwritable") from exc
+            target = parent / safe
+            if target.exists():
+                raise WorktreeConflict("worktree_path_exists")
+            self._refuse_branch_collision(branch)
+            self._refuse_preexisting_state(target)
+
+            record = build_record(
+                feature_id=safe,
+                ownership=Ownership.MANAGED,
+                phase=ProvisioningPhase.RESERVED,
+                source_root=self._source.root,
+                source_common_dir=common,
+                source_head=self._source.head,
+                worktree_root=target,
+                worktree_git_dir=target,
+                worktree_common_dir=common,
+                branch=branch,
+                base_commit=self._source.head,
+                state_dir=self._state_dir,
+                version=ROUTING_VERSION_KEYED,
+                submission_digest=submission_digest,
+            )
+            write_routing(common, record)
+            log.info("[Worktree.manager] op=reserve_keyed feature=%s", safe)
+
+            with exclusive_lease(feature_lock_path(common, safe)):
+                write_routing(common, touch_phase(record, ProvisioningPhase.PROVISIONING))
+                try:
+                    created = add_worktree(
+                        self._source,
+                        branch=branch,
+                        path=target,
+                        start=self._source.head,
+                    )
+                except (GitOperationError, UnsupportedRepository, WorktreeError, OSError) as exc:
+                    failed = touch_phase(record, ProvisioningPhase.FAILED)
+                    write_routing(common, failed)
+                    log.warning(
+                        "[Worktree.manager] op=provision_keyed outcome=failed feature=%s",
+                        safe,
+                    )
+                    raise WorktreeError("provision_failed") from exc
+
+                ready = build_record(
+                    feature_id=safe,
+                    ownership=Ownership.MANAGED,
+                    phase=ProvisioningPhase.READY,
+                    source_root=self._source.root,
+                    source_common_dir=common,
+                    source_head=self._source.head,
+                    worktree_root=created.root,
+                    worktree_git_dir=created.git_dir,
+                    worktree_common_dir=created.common_dir,
+                    branch=branch,
+                    base_commit=self._source.head,
+                    state_dir=self._state_dir,
+                    version=ROUTING_VERSION_KEYED,
+                    submission_digest=submission_digest,
+                )
+                ready = ready.model_copy(update={"created_at": record.created_at})
+                write_routing(common, ready)
+                log.info("[Worktree.manager] op=ready_keyed feature=%s", safe)
+                return KeyedAdmission(
+                    duplicate=False,
+                    record=ready,
+                    provisioned=ProvisionedWorktree(
+                        feature_id=safe, record=ready, identity=created
+                    ),
+                )
+
+    def _keyed_existing(
+        self, feature_id: str, submission_digest: str
+    ) -> KeyedAdmission | None:
+        try:
+            record = self.lookup_scoped(feature_id)
+        except WorktreeError as exc:
+            if str(exc) == "routing_missing":
+                return None
+            raise
+        if record.submission_digest != submission_digest:
+            raise WorktreeConflict("idempotency_conflict")
+        return KeyedAdmission(duplicate=True, record=record, provisioned=None)
+
+    def revalidate_scoped(self, feature_id: str) -> ProvisionedWorktree:
+        """Revalidate a scoped READY route and its live identity without a lease."""
+
+        record = self.lookup_scoped(feature_id)
+        if record.phase != ProvisioningPhase.READY:
+            raise WorktreeError("not_ready")
+        live = preflight_repository(Path(record.worktree_root))
+        assert_identity_match(
+            record,
+            live_root=live.root,
+            live_common=live.common_dir,
+            live_git_dir=live.git_dir,
+            live_branch=live.branch,
+        )
+        return ProvisionedWorktree(feature_id=record.feature_id, record=record, identity=live)
+
+    @contextlib.contextmanager
+    def lease_scoped(self, feature_id: str):
+        safe = normalize_feature_id(feature_id)
+        with exclusive_lease(feature_lock_path(self._source.common_dir, safe)):
+            record = self.lookup_scoped(safe)
+            yield record
 
     def adopt(self, worktree_path: Path) -> ProvisionedWorktree:
         """Adopt an explicit clean linked worktree in the same repository."""
@@ -428,19 +645,42 @@ class WorktreeManager:
         """Re-read routing and live identity under the feature lease."""
 
         with self.lease(feature_id) as record:
-            if record.phase != ProvisioningPhase.READY:
-                raise WorktreeError("not_ready")
-            live = preflight_repository(Path(record.worktree_root))
-            assert_identity_match(
-                record,
-                live_root=live.root,
-                live_common=live.common_dir,
-                live_git_dir=live.git_dir,
-                live_branch=live.branch,
-            )
-            if live.head != record.base_commit:
-                raise WorktreeStale("head_mismatch")
-            return ProvisionedWorktree(feature_id=record.feature_id, record=record, identity=live)
+            return self.revalidate_locked(record)
+
+    def revalidate_locked(self, record: RoutingRecord) -> ProvisionedWorktree:
+        """Validate an already-leased record without taking another lease."""
+
+        if record.phase != ProvisioningPhase.READY:
+            raise WorktreeError("not_ready")
+        live = preflight_repository(Path(record.worktree_root))
+        assert_identity_match(
+            record,
+            live_root=live.root,
+            live_common=live.common_dir,
+            live_git_dir=live.git_dir,
+            live_branch=live.branch,
+        )
+        if live.head != record.base_commit:
+            raise WorktreeStale("head_mismatch")
+        return ProvisionedWorktree(feature_id=record.feature_id, record=record, identity=live)
+
+    def publish_cancel_scoped(self, feature_id: str) -> None:
+        """Publish a validated cancel marker for a scoped admitted route."""
+
+        record = self.lookup_scoped(feature_id)
+        existing = read_cancel_marker_scoped(
+            self._source.common_dir,
+            record.feature_id,
+            expected_worktree_root=Path(record.worktree_root),
+        )
+        if existing is not None:
+            return
+        publish_cancel_marker(
+            self._source.common_dir,
+            record.feature_id,
+            worktree_root=record.worktree_root,
+        )
+
 
     def _allocate_id(self) -> str:
         for _ in range(32):

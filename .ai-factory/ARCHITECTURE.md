@@ -110,6 +110,17 @@ directory, and `WorktreeManager` lifecycle (create / adopt / inspect /
 cleanup). Managed worktrees live in an owner-only sibling parent outside the
 source checkout. Routing never stores plans or budgets.
 
+`integration/` is the optional V3 local Python service. `contracts.py` owns
+strict, frozen, versioned request/result DTOs, fixed public codes, and the
+public `ServiceError`; `service.py` owns host-issued `WorkspaceScope`,
+identity revalidation, idempotent keyed admission, bounded status/result/diff
+projection, strict single-use review decisions, and resume/cancel over the
+existing `FeatureSession`. It adds no second orchestrator, state store, ledger,
+provider loop, network service, MCP/ACP transport, background worker, or durable
+job identity. Routing v2 adds only a submission digest to keyed records; legacy
+v1 records stay unchanged. The service is not imported by the workflow engine,
+and normal reads never dispatch an LLM call or run a Git status scan.
+
 `code_index/` is the optional V2 persistent index. `identity.py` binds a cache
 namespace to the resolved checkout path, device, and inode and validates an
 owner-only external cache; `models.py` owns canonical facts serialization,
@@ -196,3 +207,4 @@ oracles into the package.
 
 - Contracts, schemas, isolation, risks, MVP acceptance under `.ai-factory/references/v1-01-*.md`
 - Spikes under `spikes/`
+- Integration service guide: `docs/integration-api.md`

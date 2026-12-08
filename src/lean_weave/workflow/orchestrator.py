@@ -28,6 +28,7 @@ from lean_weave.errors import (
     InvalidTransition,
     PlanValidationError,
     ProviderError,
+    ReviewRefusal,
     StateConflict,
     WorkflowBudgetExceeded,
 )
@@ -45,8 +46,10 @@ from lean_weave.workflow.lifecycle import (
     BaselineFn,
     BindingFn,
     ExecutionMode,
+    ResumeDecision,
     capture_continuation,
     parse_resume_decision,
+    plan_digest,
     publish_review_gate,
     validate_review_approval,
 )
@@ -215,6 +218,15 @@ class MinimalWorkflowOrchestrator:
         self._state, self._control = envelope.state, envelope.control
         if self._context_lifecycle is not None:
             self._context_lifecycle.bind_feature(normalize_feature_id(feature_id))
+        parsed_decision = parse_resume_decision(decision)
+        strict = (
+            parsed_decision is not None
+            and parsed_decision.expected_plan_digest is not None
+        )
+        if strict:
+            refusal = self._strict_review_precheck(parsed_decision)
+            if refusal is not None:
+                raise ReviewRefusal(refusal)
         if self._state.stage in {Stage.DONE, Stage.FAILED}:
             log.info(
                 "[Orchestrator.resume] feature=%s outcome=terminal stage=%s",
@@ -255,7 +267,7 @@ class MinimalWorkflowOrchestrator:
                 return self._state
             gate = self._control.review_gate
             if gate is not None and not gate.accepted:
-                if not self._accept_review(decision):
+                if not self._accept_review(decision, strict=strict):
                     return self._state
             elif reason == "review_pending" and gate is None:
                 log.warning("[Orchestrator.resume] outcome=review_gate_missing")
@@ -278,7 +290,7 @@ class MinimalWorkflowOrchestrator:
                 and not gate.accepted
                 and self._control.mode is ExecutionMode.REVIEW
             ):
-                if not self._accept_review(decision):
+                if not self._accept_review(decision, strict=strict):
                     return self._interrupt("review_pending")
             refusal = self._approval_refusal()
             if refusal is not None:
@@ -1158,28 +1170,79 @@ class MinimalWorkflowOrchestrator:
         material = self._binding_extra()
         return {str(key): str(value) for key, value in material.items()}
 
-    def _accept_review(self, decision: Any | None) -> bool:
+    def _strict_review_precheck(self, decision: ResumeDecision | None) -> str | None:
+        state = self._state
+        control = self._control
+        if decision is None or state is None or control is None:
+            return "approval_conflict"
+        if state.stage in {Stage.DONE, Stage.FAILED}:
+            return "approval_conflict"
+        if control.mode is not ExecutionMode.REVIEW:
+            return "approval_conflict"
+        gate = control.review_gate
+        if (
+            gate is None
+            or gate.accepted
+            or gate.token is None
+            or state.plan is None
+        ):
+            return "approval_conflict"
+        if decision.expected_plan_digest != gate.plan_digest:
+            return "approval_conflict"
+        if plan_digest(state.plan) != gate.plan_digest:
+            return "approval_conflict"
+        if any(
+            getattr(control, name, None) is not None
+            for name in ("pending_effect", "applied_effect", "inflight_stage", "open_attempt")
+        ):
+            return "inspection_required"
+        if self._authority_digest is not None:
+            if control.authority_digest != self._authority_digest:
+                return "approval_conflict"
+        if self._cancel_requested():
+            return "approval_conflict"
+        return None
+
+    def _accept_review(self, decision: Any | None, *, strict: bool = False) -> bool:
         state = self._require_state()
         control = self._control
         if control is None or state.plan is None:
+            if strict:
+                raise ReviewRefusal("approval_conflict")
             return False
         gate = control.review_gate
         if gate is None:
             log.warning("[Orchestrator.resume] outcome=review_gate_missing")
+            if strict:
+                raise ReviewRefusal("approval_conflict")
             self._interrupt("review_gate_missing")
             return False
         if gate.accepted:
             log.debug("[Orchestrator.resume] outcome=review_already_accepted")
+            if strict:
+                raise ReviewRefusal("approval_conflict")
             return True
         parsed = parse_resume_decision(decision)
         if parsed is None or parsed.kind != "approve_review":
             log.warning("[Orchestrator.resume] outcome=review_token_required")
+            if strict:
+                raise ReviewRefusal("approval_conflict")
             self._interrupt("review_pending")
+            return False
+        if (
+            parsed.expected_plan_digest is not None
+            and parsed.expected_plan_digest != gate.plan_digest
+        ):
+            if strict:
+                raise ReviewRefusal("approval_conflict")
+            self._interrupt("stale_plan")
             return False
         policy = self._require_policy()
         try:
             baseline = self._capture_baseline()
         except DependencyUnavailable:
+            if strict:
+                raise ReviewRefusal("approval_conflict") from None
             self._interrupt("stale_baseline")
             return False
         refusal = validate_review_approval(
@@ -1194,6 +1257,9 @@ class MinimalWorkflowOrchestrator:
             extra=self._binding_material(),
         )
         if refusal is not None:
+            if strict:
+                log.warning("[Orchestrator.resume] outcome=strict_review_refused")
+                raise ReviewRefusal("approval_conflict")
             self._interrupt(refusal)
             return False
         control.review_gate = gate.model_copy(update={"accepted": True, "token": None})
