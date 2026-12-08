@@ -28,6 +28,7 @@ from lean_weave.worktree import registry as worktree_registry
 
 from tests.adapters.mcp._wire_probe import APP_CANARY, DESCENDANT_CANARY
 from tests.integration.support import (
+    git,
     make_config,
     make_parser,
     make_repo,
@@ -37,6 +38,20 @@ from tests.integration.support import (
 REPO_ROOT = Path(__file__).parents[3]
 CHILD = Path(__file__).with_name("_stdio_child.py")
 PROBE = Path(__file__).with_name("_wire_probe.py")
+AIR_EXAMPLE = REPO_ROOT / "docs" / "examples" / "jetbrains-air-mcp.json"
+AIR_ENTRY = {
+    "mcpServers": {
+        "lean_weave": {
+            "command": "/absolute/path/to/bin/wl",
+            "args": [
+                "mcp",
+                "serve",
+                "--workspace",
+                "/absolute/path/to/source-checkout",
+            ],
+        }
+    }
+}
 ALL = frozenset(
     {"read", "start_auto", "start_review", "resume", "approve", "cancel"}
 )
@@ -502,6 +517,25 @@ def _cli_params(repo: Path, *extra: str) -> StdioServerParameters:
     )
 
 
+def _air_params(repo: Path, *, cwd: Path) -> StdioServerParameters:
+    """Load the published Air example and substitute only its placeholders."""
+
+    example = json.loads(AIR_EXAMPLE.read_text(encoding="utf-8"))
+    assert example == AIR_ENTRY
+    entry = example["mcpServers"]["lean_weave"]
+    assert set(entry) == {"command", "args"}
+    assert entry["args"][:3] == ["mcp", "serve", "--workspace"]
+    assert entry["args"][3] == "/absolute/path/to/source-checkout"
+    wl = Path(sys.executable).with_name("wl").resolve(strict=True)
+    assert os.access(wl, os.X_OK)
+    return StdioServerParameters(
+        command=str(wl),
+        args=[*entry["args"][:3], str(repo)],
+        env=_cli_params(repo).env,
+        cwd=str(cwd),
+    )
+
+
 @asynccontextmanager
 async def _socket_streams(read_socket, write_socket):
     read_writer, read_stream = anyio.create_memory_object_stream(0)
@@ -776,12 +810,14 @@ def test_setup_failures_restore_the_original_wire(mode: str, code: str):
 
 
 def test_cli_discovers_and_calls_status_against_real_fixture(tmp_path: Path):
-    repo = make_repo(tmp_path)
+    repo = make_repo(tmp_path, name="source checkout")
     config = _config(tmp_path)
     feature_id = _review_feature(repo, config)
+    direct = FeatureService(WorkspaceScope(repo, frozenset({"read"})))
 
     async def scenario():
-        params = _cli_params(repo)
+        params = _air_params(repo, cwd=tmp_path)
+        assert params.cwd == str(tmp_path)
         async with Client(params) as client:
             tools = await client.list_tools()
             assert [tool.name for tool in tools.tools] == [
@@ -793,14 +829,69 @@ def test_cli_discovers_and_calls_status_against_real_fixture(tmp_path: Path):
             assert client.protocol_version == "2026-07-28"
             assert getattr(client.session, "_discover_result", None) is not None
             assert getattr(client.session, "_initialize_result", None) is None
+
             status = await client.call_tool("status", {"feature_id": feature_id})
             assert status.is_error is False
+            assert status.content == []
+            assert status.structured_content == direct.status(
+                {"feature_id": feature_id}
+            ).model_dump(mode="json")
             assert status.structured_content["reason"] == "review_pending"
+
+            result = await client.call_tool(
+                "result", {"feature_id": feature_id, "limit": 1}
+            )
+            assert result.is_error is False
+            assert result.content == []
+            assert result.structured_content == direct.result(
+                {"feature_id": feature_id, "limit": 1}
+            ).model_dump(mode="json")
+
             forbidden = await client.call_tool(
                 "start", {"description": "x", "mode": "review"}
             )
             assert forbidden.is_error is True
             assert forbidden.structured_content["code"] == "forbidden"
+
+            missing = await client.call_tool("status", {"feature_id": "abc123"})
+            assert missing.is_error is True
+            assert missing.structured_content["code"] == "not_found"
+            leaked = json.dumps(missing.structured_content)
+            assert str(repo) not in leaked
+            for marker in ("token", "challenge", "nonce"):
+                assert marker not in leaked
+
+            unexpected = await client.call_tool(
+                "status", {"feature_id": feature_id, "workspace": str(repo)}
+            )
+            assert unexpected.is_error is True
+            assert unexpected.structured_content["code"] == "invalid_request"
+
+        sibling = tmp_path / "sibling"
+        git(repo, "worktree", "add", "-q", "-b", "sibling", str(sibling))
+
+        async with Client(_air_params(sibling, cwd=tmp_path)) as client:
+            tools = await client.list_tools()
+            assert [tool.name for tool in tools.tools] == [
+                "status",
+                "result",
+                "diff",
+                "approval_status",
+            ]
+            foreign = await client.call_tool("status", {"feature_id": feature_id})
+            assert foreign.is_error is True
+            assert foreign.structured_content["code"] == "not_found"
+
+        async with Client(_air_params(repo, cwd=sibling)) as client:
+            still_bound = await client.call_tool(
+                "status", {"feature_id": feature_id}
+            )
+            assert still_bound.is_error is False
+            assert still_bound.structured_content["reason"] == "review_pending"
+
+        unchanged = direct.status({"feature_id": feature_id})
+        assert unchanged.status == status.structured_content["status"]
+        assert unchanged.reason == "review_pending"
 
     anyio.run(scenario)
 

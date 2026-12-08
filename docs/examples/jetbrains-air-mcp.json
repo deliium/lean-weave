@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "lean_weave": {
+      "command": "/absolute/path/to/bin/wl",
+      "args": ["mcp", "serve", "--workspace", "/absolute/path/to/source-checkout"]
+    }
+  }
+}

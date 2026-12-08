@@ -63,6 +63,7 @@ uv run wl feature --help
 | [Worktree workflow](docs/worktree-workflow.md) | Feature CLI, approvals, cancel, cleanup |
 | [Local MCP adapter](docs/mcp.md) | Optional stdio server, grants, terminal approval, recovery |
 | [OpenCode client](docs/opencode.md) | Opt-in local MCP config, permissions, review and recovery |
+| [JetBrains Air in PyCharm](docs/air-in-pycharm.md) | Air MCP registration, identity, approval, troubleshooting |
 | [Benchmarks](docs/benchmarks.md) | Installed run/compare/report, thresholds, fixture corpus, live limits, V2 protocol |
 | [V2 readiness](docs/v2-readiness.md) | V2 end-to-end validation, token/retrieval/cache evidence, verdict and risks |
 | [V2 release evidence](docs/v2-release-evidence.md) | Clean-build binding, blind holdout protocol, offline/live dispositions, decide gates |
