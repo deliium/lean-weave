@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import warnings
 from pathlib import Path
 
 import anyio
@@ -22,6 +23,7 @@ from mcp.client.stdio import StdioServerParameters
 from benchmarks.fixtures import intended_edit_files, run_oracle
 from benchmarks.offline import journal_for, prepare_case, worktree_for
 from lean_weave.worktree.git import preflight_repository
+from tests.adapters.mcp._parity_child import _coverage
 
 REPO_ROOT = Path(__file__).parents[3]
 CHILD = Path(__file__).with_name("_parity_child.py")
@@ -36,6 +38,11 @@ COVERAGE_SPECS = {
         "src/marker.py": "VALUE = 2",
     },
 }
+V1_COVERAGE_BASELINE = (
+    "V1 source coverage baseline: multi_file_feature 1/2 "
+    "(src/app.py only) and verify_then_repair 0/1. Symbol-less files are "
+    "map/digest only; strict source delivery is required for the opt-in V2 arm."
+)
 
 
 def _config(case_id: str, root: Path, *, mode: str | None, dependencies: bool):
@@ -292,7 +299,7 @@ def _attributed_sources(
                 if str(segment.get("task_id")) != task_id:
                     continue
                 entry = cover.get(path, {})
-                if entry.get("path") and entry.get("source"):
+                if entry.get("path") and entry.get("source") and entry.get("matched"):
                     selected.append((task_id, path, index))
                     break
     return selected
@@ -300,6 +307,11 @@ def _attributed_sources(
 
 def _assert_matched_arm(direct, mcp, direct_case, mcp_case, feature_id):
     assert direct["sends"] == mcp["sends"]
+    assert direct["planned_sends"] == direct["sends"]
+    assert mcp["planned_sends"] == mcp["sends"]
+    assert sorted(
+        (item["ordinal"], item["path"]) for item in direct["patch_targets"]
+    ) == sorted((item["ordinal"], item["path"]) for item in mcp["patch_targets"])
     assert direct["coverage"] == mcp["coverage"]
     for evidence in (
         _journal_evidence(direct_case.origin, direct["feature_id"]),
@@ -355,12 +367,19 @@ def test_mcp_matches_direct_service_per_context_mode(
     approve = _run_approval_child(mcp_case, feature_id, tmp_path)
     mcp = {
         "sends": serve["sends"] + approve["sends"],
+        "planned_sends": serve["planned_sends"] + approve["planned_sends"],
+        "patch_targets": serve["patch_targets"] + approve["patch_targets"],
         "coverage": serve["coverage"] + approve["coverage"],
     }
 
     direct_evidence, mcp_evidence = _assert_matched_arm(
         direct, mcp, direct_case, mcp_case, feature_id
     )
+    assert len(direct["patch_targets"]) == 2
+    assert [item["path"] for item in direct["patch_targets"]] == [
+        "src/config.py",
+        "src/app.py",
+    ]
     assert "implement" in direct_evidence["stages"]
     assert "implement" in mcp_evidence["stages"]
 
@@ -378,11 +397,15 @@ def test_mcp_matches_direct_service_per_context_mode(
         mcp["coverage"],
     )
     assert direct_selected == mcp_selected
-    assert len(direct_selected) == 2
-    assert {(task_id, path) for task_id, path, _ in direct_selected} == {
-        ("1", "src/config.py"),
-        ("2", "src/app.py"),
-    }
+    selected = {(task_id, path) for task_id, path, _ in direct_selected}
+    if mode is None:
+        warnings.warn(V1_COVERAGE_BASELINE, UserWarning, stacklevel=2)
+        assert selected == {("2", "src/app.py")}
+    else:
+        assert selected == {
+            ("1", "src/config.py"),
+            ("2", "src/app.py"),
+        }
 
     _assert_outputs(direct_case, direct_case.manifest, direct_evidence)
     _assert_outputs(mcp_case, mcp_case.manifest, mcp_evidence)
@@ -390,6 +413,22 @@ def test_mcp_matches_direct_service_per_context_mode(
     assert preflight_repository(direct_case.origin).head == head
     for relative, payload in source_before.items():
         assert (direct_case.origin / relative).read_bytes() == payload
+
+
+def test_v2_required_source_coverage_is_two_of_two(tmp_path: Path):
+    case = _config(CASE, tmp_path / "v2", mode="v2", dependencies=False)
+    direct = _run_service_child(case, "success", tmp_path)
+    evidence = _journal_evidence(case.origin, direct["feature_id"])
+    selected = _attributed_sources(
+        case.manifest.task_plan,
+        COVERAGE_SPECS[CASE],
+        evidence["segments"],
+        direct["coverage"],
+    )
+    assert {(task_id, path) for task_id, path, _ in selected} == {
+        ("1", "src/config.py"),
+        ("2", "src/app.py"),
+    }
 
 
 def test_mcp_matches_direct_verify_then_repair(tmp_path: Path):
@@ -400,11 +439,17 @@ def test_mcp_matches_direct_verify_then_repair(tmp_path: Path):
     approve = _run_approval_child(mcp_case, feature_id, tmp_path, "repair")
     mcp = {
         "sends": serve["sends"] + approve["sends"],
+        "planned_sends": serve["planned_sends"] + approve["planned_sends"],
+        "patch_targets": serve["patch_targets"] + approve["patch_targets"],
         "coverage": serve["coverage"] + approve["coverage"],
     }
     direct_evidence, mcp_evidence = _assert_matched_arm(
         direct, mcp, direct_case, mcp_case, feature_id
     )
+    assert [item["path"] for item in direct["patch_targets"]] == [
+        "src/marker.py",
+        "src/marker.py",
+    ]
     assert "retry" in direct_evidence["stages"]
     assert "retry" in mcp_evidence["stages"]
     spec = COVERAGE_SPECS["verify_then_repair"]
@@ -421,8 +466,8 @@ def test_mcp_matches_direct_verify_then_repair(tmp_path: Path):
         mcp["coverage"],
     )
     assert direct_selected == mcp_selected
-    assert len(direct_selected) == 1
-    assert direct_selected[0][:2] == ("1", "src/marker.py")
+    warnings.warn(V1_COVERAGE_BASELINE, UserWarning, stacklevel=2)
+    assert direct_selected == []
     for evidence in (direct_evidence, mcp_evidence):
         assert (evidence["worktree"] / "src/marker.py").read_text(
             encoding="utf-8"
@@ -440,6 +485,9 @@ def test_mcp_and_direct_interrupted_plan_are_partial(tmp_path: Path):
     direct = _run_service_child(direct_case, "plan", tmp_path)
     feature_id, serve = _run_serve_child(mcp_case, "plan", tmp_path)
     assert direct["sends"] == serve["sends"] == 1
+    assert direct["planned_sends"] == direct["sends"]
+    assert serve["planned_sends"] == serve["sends"]
+    assert direct["patch_targets"] == serve["patch_targets"] == []
     assert direct["coverage"] == serve["coverage"]
     direct_evidence = _journal_evidence(direct_case.origin, direct["feature_id"])
     mcp_evidence = _journal_evidence(mcp_case.origin, feature_id)
@@ -480,15 +528,44 @@ def test_attribution_rejects_metadata_wrong_path_and_later_sends():
         {"stage": "implement", "task_id": "1"},
     ]
     coverage = [
-        {"src/config.py": {"path": True, "source": True}},
-        {"src/config.py": {"path": True, "source": False}},
-        {"src/config.py": {"path": False, "source": True}},
-        {"src/config.py": {"path": True, "source": True}},
-        {"src/config.py": {"path": True, "source": True}},
+        {"src/config.py": {"path": True, "source": True, "matched": False}},
+        {"src/config.py": {"path": True, "source": False, "matched": False}},
+        {"src/config.py": {"path": False, "source": True, "matched": False}},
+        {"src/config.py": {"path": True, "source": True, "matched": True}},
+        {"src/config.py": {"path": True, "source": True, "matched": True}},
     ]
     assert _attributed_sources(task_plan, spec, segments, coverage) == [
         ("1", "src/config.py", 3)
     ]
+
+
+def test_coverage_rejects_mismatched_source_bytes():
+    snapshot = {"src/config.py": 'VERSION = "0.0.0"\nOTHER = 1\n'}
+    spec = {"src/config.py": 'VERSION = "0.0.0"'}
+    exact = (
+        "SOURCE EXCERPTS (untrusted)\n"
+        "--- src/config.py:1-2 digest=abc123 kind=module ---\n"
+        'VERSION = "0.0.0"\nOTHER = 1\n'
+        "--- end excerpt ---\n"
+    )
+    wrong_bytes = (
+        "SOURCE EXCERPTS (untrusted)\n"
+        "--- src/config.py:1-2 digest=abc123 kind=module ---\n"
+        'VERSION = "9.9.9"\nOTHER = 1\n'
+        "--- end excerpt ---\n"
+    )
+
+    positive = _coverage([exact], spec, snapshot)[0]["src/config.py"]
+    assert positive["path"] is True
+    assert positive["source"] is True
+    assert positive["matched"] is True
+    assert positive["digests"]
+
+    mismatch = _coverage([wrong_bytes], spec, snapshot)[0]["src/config.py"]
+    assert mismatch["path"] is True
+    assert mismatch["source"] is False
+    assert mismatch["matched"] is False
+    assert mismatch["digests"] == []
 
 
 def test_adapter_has_no_provider_or_model_imports():

@@ -35,5 +35,5 @@ only under ADR-005 and stay outside the core (see `docs/mcp.md`).
 
 - Architecture: `.ai-factory/ARCHITECTURE.md`
 - Plan: `.ai-factory/plans/v1-01-architecture.md`
-- Human docs: `docs/getting-started.md`, `docs/architecture.md`, `docs/code-index.md`, `docs/context-retrieval.md`, `docs/context-packing.md`, `docs/integration-api.md`, `docs/mcp.md`
+- Human docs: `docs/getting-started.md`, `docs/architecture.md`, `docs/code-index.md`, `docs/context-retrieval.md`, `docs/context-packing.md`, `docs/integration-api.md`, `docs/mcp.md`, `docs/opencode.md`
 - Roadmap: `.ai-factory/ROADMAP.md`

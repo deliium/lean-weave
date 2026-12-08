@@ -14,7 +14,7 @@ Lean Weave installation remains free of the MCP SDK.
 The SDK is an optional extra and is never a default dependency:
 
 ```bash
-# default install: no MCP SDK, no adapter entrypoint
+# default install: no MCP SDK, no default adapter launch
 uv sync
 
 # optional adapter install
@@ -58,6 +58,9 @@ Rules:
 - Start is review-only. An explicitly granted resume may continue previously
   authorized work.
 - Both `wl` and `lean-weave` share the same behavior.
+- The installed launcher does not inject a workspace-code isolation backend.
+  Checks that require one fail closed; do not disable required verification to
+  make a run pass.
 
 If the SDK is missing, launch fails before serving with a fixed stderr error and
 a nonzero exit. The `[mcp]` install hint is shown only when the SDK is absent.
@@ -157,12 +160,18 @@ work: inspect existing records by feature ID, or reissue only the same keyed
 start to resolve an unknown admission. The adapter never replays a request
 automatically.
 
-The transport requires Linux pipes/FIFOs on stdin and stdout. It duplicates the
+The transport accepts Linux-local stdin/stdout pairs: two FIFOs or the distinct
+connected `AF_UNIX`/`SOCK_STREAM` endpoints an OpenCode-style launcher assigns to
+fd 0/1. Input must be readable, output writable, and `O_RDWR` is allowed for
+both. It rejects mixed kinds, regular files, TTYs, internet sockets, listeners,
+unconnected Unix sockets, datagrams, and duplicate socket endpoints. Keep stderr
+separate; do not merge it into either wire endpoint. The adapter duplicates the
 wire descriptors non-inheritably, diverts fd 0 to `/dev/null` and fd 1 to stderr
 so stray application or child output cannot enter the protocol channel, bounds
 input frames at 128 KiB, caps outstanding request IDs at 16 (numeric-equivalent
 IDs collide), and gives each output frame a five-second total partial-write
-deadline. Descriptors and flags are restored when the SDK transport tasks finish.
+deadline. Descriptors and flags are restored when the SDK transport tasks finish,
+including after a partial setup failure.
 
 **V3 stdio has no durable execution if the host process dies.** Feature
 checkpoints can still be inspected with `wl status`/`wl result`, and the same
@@ -190,6 +199,7 @@ internal tests are not formal release evidence.
 
 ## See also
 
+- [OpenCode client](opencode.md) — opt-in project config, permissions, review and recovery
 - [Integration API](integration-api.md) — the public service behind every tool
 - [CLI reference](cli.md) — `wl mcp serve` and `wl mcp approve`
 - [Worktree workflow](worktree-workflow.md) — isolation, approvals, cancellation

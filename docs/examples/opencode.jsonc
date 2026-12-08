@@ -1,0 +1,71 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "lean_weave": {
+        "type": "local",
+        "command": [
+          "/ABSOLUTE/PATH/TO/wl",
+          "mcp",
+          "serve",
+          "--workspace",
+          "/ABSOLUTE/CANONICAL/GIT/TOP_LEVEL"
+        ],
+        "cwd": ".",
+        "disabled": true,
+        "protocol": "2026-07-28",
+        "codemode": false,
+        "pool": false
+      }
+    }
+  },
+  "agents": {
+    "lean-weave-client": {
+      "mode": "primary",
+      "description": "Requests Lean Weave feature work and presents bounded status, result and diff snapshots.",
+      "system": "Use only the lean_weave_* MCP tools for the feature in this session. Send a short description, mode \"review\", and one user-provided stable idempotency_key. Never plan, edit, verify, repair, or start a worktree yourself. Show the feature_id and business status, keep inspection limits small, and report tool or transport errors separately. The operator supplies workspace scope, grants and approvals outside this session.",
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "lean_weave_status",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "lean_weave_result",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "lean_weave_diff",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "lean_weave_approval_status",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "lean_weave_start",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "lean_weave_resume",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "lean_weave_cancel",
+          "resource": "*",
+          "effect": "ask"
+        }
+      ]
+    }
+  }
+}
