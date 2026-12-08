@@ -113,7 +113,7 @@ def test_persistent_unavailable_publish_inspection_bypasses(cache, monkeypatch):
     assert cache.publish(_key("a"), _proof("a"), {"v": 1}, codec=codec) is True
     real_store = cache._store
     scripted_store = _ScriptedInspection(
-        real_store(cache._location()), [CacheHealth.UNAVAILABLE] * 100
+        real_store(cache._location()), [CacheHealth.UNAVAILABLE] * 1000
     )
 
     monkeypatch.setattr(cache, "_store", lambda location: scripted_store)

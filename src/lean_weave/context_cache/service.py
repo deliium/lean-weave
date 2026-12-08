@@ -496,11 +496,11 @@ class SqliteContextCache:
         )
 
     def _write_rows(self, location, rows, events) -> bool:
-        for attempt in range(50):
+        for attempt in range(200):
             try:
                 return self._write_rows_once(location, rows, events)
             except CodeIndexError as exc:
-                if exc.code in {"busy", "storage_unavailable"} and attempt < 49:
+                if exc.code in {"busy", "storage_unavailable"} and attempt < 199:
                     _sleep_short()
                     continue
                 log.debug(
@@ -540,13 +540,13 @@ class SqliteContextCache:
 
     @staticmethod
     def _publish_with_retry(store, rows, events) -> bool:
-        for attempt in range(50):
+        for attempt in range(200):
             try:
                 return store.publish(rows, events)
             except CodeIndexError as exc:
                 if (
                     exc.code not in {"busy", "storage_unavailable"}
-                    or attempt >= 49
+                    or attempt >= 199
                 ):
                     raise
                 _sleep_short()
@@ -554,7 +554,7 @@ class SqliteContextCache:
 
     def _prepare_store(self) -> None:
         location = self._location()
-        for attempt in range(50):
+        for attempt in range(200):
             try:
                 with self._exclusive_lease() as fd:
                     current = read_epoch(fd)
@@ -568,13 +568,13 @@ class SqliteContextCache:
                         store.migrate_v1()
                     return
             except CodeIndexError as exc:
-                if exc.code != "busy" or attempt >= 49:
+                if exc.code != "busy" or attempt >= 199:
                     raise
                 _sleep_short()
 
     def _migrate(self) -> None:
         location = self._location()
-        for attempt in range(50):
+        for attempt in range(200):
             try:
                 with self._exclusive_lease() as fd:
                     if read_epoch(fd) is None:
@@ -586,7 +586,7 @@ class SqliteContextCache:
                     )
                     return
             except CodeIndexError as exc:
-                if exc.code != "busy" or attempt >= 49:
+                if exc.code != "busy" or attempt >= 199:
                     raise
                 _sleep_short()
 

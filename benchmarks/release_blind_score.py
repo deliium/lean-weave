@@ -60,7 +60,28 @@ def _load_json(path: Path) -> dict[str, Any]:
     return data
 
 
-def validate_suite(suite: Mapping[str, Any]) -> list[str]:
+def _interval_ok(item: Mapping[str, Any]) -> bool:
+    start = item.get("start_line")
+    end = item.get("end_line", start)
+    return (
+        isinstance(start, int)
+        and isinstance(end, int)
+        and start >= 1
+        and end >= start
+        and isinstance(item.get("path"), str)
+        and bool(item.get("path"))
+    )
+
+
+def _unique_keys(items: Sequence[Any], key) -> bool:
+    keys = [key(item) for item in items]
+    return len(keys) == len(set(keys))
+
+
+def validate_suite(
+    suite: Mapping[str, Any],
+    labels: Mapping[str, Any] | None = None,
+) -> list[str]:
     """Validate freeze-time suite schema without looking at candidate output."""
 
     errors: list[str] = []
@@ -78,24 +99,98 @@ def validate_suite(suite: Mapping[str, Any]) -> list[str]:
     if len(heavy) < 8:
         errors.append("insufficient_dependency_heavy")
     for item in heavy:
-        labels = item.get("required_dependencies") or []
-        if len(labels) < 2:
+        deps = item.get("required_dependencies") or []
+        if len(deps) < 2:
             errors.append("dependency_heavy_underlabeled")
             break
+    ids: list[str] = []
     for item in cases or []:
         if not isinstance(item, dict):
             errors.append("case_not_object")
             continue
+        case_id = item.get("id")
+        if not isinstance(case_id, str) or not case_id:
+            errors.append("case_id_invalid")
+        else:
+            ids.append(case_id)
         files = item.get("relevant_files") or []
         symbols = item.get("relevant_symbols") or []
         deps = item.get("required_dependencies") or []
         if not files and not symbols and not deps:
             errors.append("empty_denominator")
-        seen_ids: set[str] = set()
-        for file_id in files:
-            if file_id in seen_ids:
-                errors.append("duplicate_file_id")
-            seen_ids.add(str(file_id))
+        if not _unique_keys(files, str):
+            errors.append("duplicate_file_id")
+        if not _unique_keys(
+            symbols,
+            lambda symbol: _symbol_key(symbol) if isinstance(symbol, Mapping) or isinstance(symbol, Sequence) and not isinstance(symbol, str) else str(symbol),
+        ):
+            errors.append("duplicate_symbol_id")
+        if not _unique_keys(deps, lambda dep: json.dumps(dep, sort_keys=True)):
+            errors.append("duplicate_dependency")
+        for dep in deps:
+            if not isinstance(dep, Mapping) or not _interval_ok(dep):
+                errors.append("invalid_required_interval")
+                break
+        anchor = item.get("edit_anchor")
+        if not isinstance(anchor, Mapping) or not _interval_ok(anchor):
+            errors.append("edit_anchor_invalid")
+    if len(ids) != len(set(ids)):
+        errors.append("duplicate_case_id")
+    if labels is not None:
+        errors.extend(validate_labels(suite, labels))
+    return list(dict.fromkeys(errors))
+
+
+def _label_cases(labels: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    cases = labels.get("cases")
+    if isinstance(cases, list):
+        return {
+            str(item.get("id")): item
+            for item in cases
+            if isinstance(item, dict) and item.get("id")
+        }
+    if any(isinstance(value, Mapping) for value in labels.values()):
+        return {
+            str(key): value
+            for key, value in labels.items()
+            if isinstance(value, Mapping)
+        }
+    return {"__single__": labels}
+
+
+def validate_labels(
+    suite: Mapping[str, Any], labels: Mapping[str, Any]
+) -> list[str]:
+    """Validate the private oracle preflight against the label-free suite."""
+
+    errors: list[str] = []
+    suite_ids = {str(item.get("id")) for item in suite.get("cases") or [] if isinstance(item, dict)}
+    by_case = _label_cases(labels)
+    if set(by_case) != suite_ids:
+        errors.append("label_case_set_mismatch")
+    for case_id, label in by_case.items():
+        if not isinstance(label, Mapping):
+            errors.append("label_malformed")
+            continue
+        files = label.get("relevant_files") or []
+        symbols = label.get("relevant_symbols") or []
+        deps = label.get("required_dependencies") or []
+        if not files and not symbols and not deps:
+            errors.append("empty_denominator")
+        if not _unique_keys(files, str):
+            errors.append("duplicate_file_id")
+        if not _unique_keys(deps, lambda dep: json.dumps(dep, sort_keys=True)):
+            errors.append("duplicate_dependency")
+        for dep in deps:
+            if not isinstance(dep, Mapping) or not _interval_ok(dep):
+                errors.append("invalid_required_interval")
+                break
+        if label.get("dependency_heavy"):
+            if len(deps) < 2:
+                errors.append("dependency_heavy_underlabeled")
+        anchor = label.get("edit_anchor")
+        if not isinstance(anchor, Mapping) or not _interval_ok(anchor):
+            errors.append("edit_anchor_invalid")
     return list(dict.fromkeys(errors))
 
 
@@ -421,6 +516,180 @@ def verify_ed25519_detached(
     return completed.returncode == 0
 
 
+CAPTURE_INDEX_SCHEMA = "lw-blind-capture-index-v1"
+CAPTURE_SEAL_SCHEMA = "lw-blind-capture-seal-v1"
+
+
+def _slot_set(start_arm: str) -> set[tuple[int, int, str]]:
+    other = "v2" if start_arm == "v1" else "v1"
+    slots: set[tuple[int, int, str]] = set()
+    for repeat in (1, 2, 3):
+        order = (start_arm, other) if repeat in (1, 3) else (other, start_arm)
+        for ordinal, arm in enumerate(order, start=1):
+            slots.add((repeat, ordinal, arm))
+    return slots
+
+
+def _repeat_signature(record: Mapping[str, Any]) -> str:
+    return canonical_digest(
+        {
+            "status": record.get("status"),
+            "spans": record.get("spans") or [],
+            "context_bytes": record.get("context_bytes"),
+            "canonical_message_bytes": record.get("canonical_message_bytes"),
+            "estimated_input_tokens": record.get("estimated_input_tokens"),
+        }
+    )
+
+
+def validate_capture_index(
+    index: Mapping[str, Any],
+    *,
+    suite_path: Path,
+    schedule_path: Path,
+    evidence_root: Path,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Validate the sealed index, rehashing captures and checking six slots."""
+
+    errors: list[str] = []
+    if index.get("schema") != CAPTURE_INDEX_SCHEMA:
+        return ["holdout_invalid"], []
+    if index.get("suite_digest") != sha256_file(suite_path):
+        errors.append("holdout_invalid")
+    if index.get("schedule_digest") != sha256_file(schedule_path):
+        errors.append("holdout_invalid")
+    suite = _load_json(suite_path)
+    schedule = _load_json(schedule_path)
+    scheduled = schedule.get("cases")
+    entries = index.get("cases")
+    if not isinstance(scheduled, list) or not isinstance(entries, list):
+        return list(dict.fromkeys([*errors, "pair_incomplete"])), []
+    if [str(item.get("case_id")) for item in entries] != [
+        str(item.get("case_id")) for item in scheduled
+    ]:
+        errors.append("pair_incomplete")
+    captures: list[dict[str, Any]] = []
+    for entry, slot in zip(entries, scheduled):
+        if not isinstance(entry, Mapping):
+            errors.append("holdout_invalid")
+            continue
+        relative = entry.get("relative")
+        if not isinstance(relative, str) or Path(relative).is_absolute() or ".." in Path(relative).parts:
+            errors.append("holdout_invalid")
+            continue
+        path = (evidence_root / relative).resolve()
+        try:
+            path.relative_to(evidence_root.resolve())
+        except ValueError:
+            errors.append("holdout_invalid")
+            continue
+        if not path.is_file() or path.is_symlink():
+            errors.append("pair_incomplete")
+            continue
+        if sha256_file(path) != entry.get("sha256"):
+            errors.append("output_digest_mismatch")
+            continue
+        capture = _load_json(path)
+        if str(capture.get("case_id")) != str(slot.get("case_id")):
+            errors.append("capture_nondeterministic")
+            continue
+        records = capture.get("records") or []
+        observed = {
+            (int(item.get("repeat", 0)), int(item.get("ordinal", 0)), str(item.get("arm")))
+            for item in records
+            if isinstance(item, Mapping)
+        }
+        if observed != _slot_set(str(slot.get("start_arm"))):
+            errors.append("pair_incomplete")
+        for arm in ("v1", "v2"):
+            signatures = {
+                _repeat_signature(item)
+                for item in records
+                if isinstance(item, Mapping) and str(item.get("arm")) == arm
+            }
+            if len(signatures) != 1:
+                errors.append("capture_nondeterministic")
+        captures.append(capture)
+    return list(dict.fromkeys(errors)), captures
+
+
+def score_index(
+    captures: Sequence[Mapping[str, Any]],
+    labels: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Score every sealed case and every paired repeat; all must pass."""
+
+    by_case = _label_cases(labels)
+    reason_codes: list[str] = []
+    gates: dict[str, bool] = {}
+    arms: dict[str, list[dict[str, Any]]] = {"v1": [], "v2": []}
+    scored_cases = 0
+    for capture in captures:
+        case_id = str(capture.get("case_id"))
+        labels_for_case = by_case.get(case_id)
+        if not isinstance(labels_for_case, Mapping):
+            reason_codes.append("holdout_invalid")
+            continue
+        records = capture.get("records") or []
+        for repeat in (1, 2, 3):
+            pair_records = [
+                item for item in records if int(item.get("repeat", 0)) == repeat
+            ]
+            by_arm = {str(item.get("arm")): item for item in pair_records}
+            if set(by_arm) != {"v1", "v2"}:
+                reason_codes.append("pair_incomplete")
+                continue
+            scored = score_pair(
+                capture={"case_id": case_id, "records": list(by_arm.values())},
+                labels=labels_for_case,
+            )
+            scored_cases += 1
+            reason_codes.extend(scored.get("reason_codes") or [])
+            for name, value in (scored.get("gates") or {}).items():
+                gates[name] = gates.get(name, True) and bool(value)
+            for arm in ("v1", "v2"):
+                row = (scored.get("arms") or {}).get(arm)
+                if isinstance(row, Mapping):
+                    arms[arm].append(dict(row))
+    if scored_cases != len(captures) * 3:
+        reason_codes.append("pair_incomplete")
+    aggregate_arms: dict[str, Any] = {}
+    for arm, rows in arms.items():
+        if not rows:
+            aggregate_arms[arm] = {}
+            continue
+        numeric = {}
+        for key in (
+            "missing_dependencies",
+            "file_recall_at_5",
+            "file_precision_at_5",
+            "symbol_recall_at_5",
+            "symbol_precision_at_5",
+            "context_bytes",
+            "estimated_input_tokens",
+        ):
+            values = [row.get(key) for row in rows if isinstance(row.get(key), (int, float))]
+            numeric[key] = (sum(values) / len(values)) if values else None
+        latencies = [
+            float((row.get("timing_ms") or {}).get("total"))
+            for row in rows
+            if isinstance((row.get("timing_ms") or {}).get("total"), (int, float))
+        ]
+        aggregate_arms[arm] = {
+            **numeric,
+            "latency": aggregate_latencies(latencies),
+            "repeats": len(rows),
+        }
+    ok = not reason_codes and all(gates.values())
+    return {
+        "ok": ok,
+        "reason_codes": list(dict.fromkeys(reason_codes)),
+        "gates": gates,
+        "arms": aggregate_arms,
+        "cases": len(captures),
+    }
+
+
 def build_blind_receipt(
     *,
     run_id: str,
@@ -431,8 +700,15 @@ def build_blind_receipt(
     capture_digest: str,
     score: Mapping[str, Any],
     schedule_digest: str,
+    config_digest: str | None = None,
+    output_hashes: Mapping[str, str] | None = None,
+    output_paths: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     status = "pass" if score.get("ok") else "fail"
+    hashes = dict(output_hashes or {})
+    paths = dict(output_paths or {})
+    if not hashes:
+        hashes = {"capture": capture_digest, "schedule": schedule_digest}
     return {
         "schema": SCHEMA_BLIND_RECEIPT,
         "envelope": {
@@ -442,19 +718,50 @@ def build_blind_receipt(
             "artifact_id": artifact_id,
             "commit": commit,
             "wheel_sha256": wheel_sha256,
-            "config_digest": None,
+            "config_digest": config_digest,
             "dataset_digest": suite_digest,
+            "schedule_digest": schedule_digest,
+            "source_tree": "clean",
             "runner_mode": "installed-wheel",
-            "output_hashes": {
-                "capture": capture_digest,
-                "schedule": schedule_digest,
-            },
+            "output_hashes": hashes,
+            "output_paths": paths,
             "status": status,
             "reason_codes": list(score.get("reason_codes") or []),
         },
         "gates": dict(score.get("gates") or {}),
         "arms": dict(score.get("arms") or {}),
     }
+
+
+def canonical_bytes(payload: Mapping[str, Any]) -> bytes:
+    return (
+        json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("utf-8")
+        + b"\n"
+    )
+
+
+def _validate_schedule_shape(
+    schedule: Mapping[str, Any], suite: Mapping[str, Any]
+) -> list[str]:
+    errors: list[str] = []
+    if schedule.get("schema") != "lw-blind-schedule-v1":
+        errors.append("holdout_invalid")
+    if schedule.get("repeats") != 3:
+        errors.append("schedule_incomplete")
+    scheduled = schedule.get("cases")
+    suite_ids = [str(item.get("id")) for item in suite.get("cases") or [] if isinstance(item, dict)]
+    if not isinstance(scheduled, list) or [str(item.get("case_id")) for item in scheduled] != suite_ids:
+        errors.append("holdout_invalid")
+    for item in scheduled or []:
+        if not isinstance(item, Mapping) or item.get("start_arm") not in {"v1", "v2"}:
+            errors.append("holdout_invalid")
+    return list(dict.fromkeys(errors))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -464,6 +771,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     validate = sub.add_parser("validate-suite")
     validate.add_argument("--suite", required=True)
+    validate.add_argument("--labels", default=None)
 
     score_cmd = sub.add_parser("score")
     score_cmd.add_argument("--capture", required=True)
@@ -475,6 +783,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     score_cmd.add_argument("--wheel-sha256", default=None)
     score_cmd.add_argument("--suite-digest", required=True)
     score_cmd.add_argument("--schedule-digest", required=True)
+    score_cmd.add_argument("--suite", default=None)
+    score_cmd.add_argument("--schedule", default=None)
+    score_cmd.add_argument("--seal", default=None)
+    score_cmd.add_argument("--score-output", default=None)
+    score_cmd.add_argument("--evidence-root", default=None)
+    score_cmd.add_argument("--config-digest", default=None)
 
     verify_sig = sub.add_parser("verify-signature")
     verify_sig.add_argument("--openssl", default="openssl")
@@ -489,7 +803,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.command == "validate-suite":
         suite = _load_json(Path(args.suite).resolve())
-        errors = validate_suite(suite)
+        labels = (
+            _load_json(Path(args.labels).resolve()) if args.labels else None
+        )
+        errors = validate_suite(suite, labels)
         if errors:
             errors = list(dict.fromkeys([*errors, "holdout_invalid"]))
         print(json.dumps({"ok": not errors, "errors": errors}, sort_keys=True))
@@ -514,24 +831,102 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"ok": True, "retired": True}, sort_keys=True))
         return 0
 
-    capture = _load_json(Path(args.capture).resolve())
+    capture_path = Path(args.capture).resolve()
     labels = _load_json(Path(args.labels).resolve())
-    scored = score_pair(capture=capture, labels=labels)
+    out = Path(args.output).resolve()
+    if out.exists():
+        log.error("duplicate_blind_receipt")
+        return 1
+
+    if args.suite and args.schedule and args.seal and args.score_output and args.evidence_root:
+        evidence_root = Path(args.evidence_root).resolve()
+        suite_path = Path(args.suite).resolve()
+        schedule_path = Path(args.schedule).resolve()
+        seal_path = Path(args.seal).resolve()
+        suite = _load_json(suite_path)
+        schedule = _load_json(schedule_path)
+        index = _load_json(capture_path)
+        errors = validate_suite(suite, labels)
+        errors.extend(_validate_schedule_shape(schedule, suite))
+        index_errors, captures = validate_capture_index(
+            index,
+            suite_path=suite_path,
+            schedule_path=schedule_path,
+            evidence_root=evidence_root,
+        )
+        errors.extend(index_errors)
+        seal = _load_json(seal_path)
+        if (
+            seal.get("schema") != CAPTURE_SEAL_SCHEMA
+            or seal.get("index_sha256") != sha256_file(capture_path)
+            or seal.get("run_id") != args.run_id
+            or seal.get("artifact_id") != args.artifact_id
+        ):
+            errors.append("holdout_invalid")
+        if errors:
+            scored = {
+                "ok": False,
+                "reason_codes": list(dict.fromkeys(errors)),
+                "gates": {},
+                "arms": {},
+            }
+        else:
+            scored = score_index(captures, labels)
+        score_output = Path(args.score_output).resolve()
+        score_payload = {
+            "schema": "lw-blind-score-v1",
+            "suite_digest": sha256_file(suite_path),
+            "schedule_digest": sha256_file(schedule_path),
+            **scored,
+        }
+        if score_output.exists():
+            return 1
+        score_output.parent.mkdir(parents=True, exist_ok=True)
+        score_output.write_bytes(canonical_bytes(score_payload))
+        hashes: dict[str, str] = {}
+        paths: dict[str, str] = {}
+        for role, path in (
+            ("capture_index", capture_path),
+            ("capture_seal", seal_path),
+            ("score_result", score_output),
+        ):
+            try:
+                paths[role] = path.relative_to(evidence_root).as_posix()
+            except ValueError:
+                print(json.dumps({"ok": False, "error": "output_outside_root"}, sort_keys=True))
+                return 1
+            hashes[role] = sha256_file(path)
+        receipt = build_blind_receipt(
+            run_id=args.run_id,
+            artifact_id=args.artifact_id,
+            commit=args.commit,
+            wheel_sha256=args.wheel_sha256,
+            suite_digest=sha256_file(suite_path),
+            capture_digest=sha256_file(capture_path),
+            score=scored,
+            schedule_digest=sha256_file(schedule_path),
+            config_digest=args.config_digest,
+            output_hashes=hashes,
+            output_paths=paths,
+        )
+        receipt["latency"] = (scored.get("arms") or {}).get("v2", {}).get("latency") or {}
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(canonical_bytes(receipt))
+        print(json.dumps({"ok": scored.get("ok"), "status": receipt["envelope"]["status"]}, sort_keys=True))
+        return 0 if scored.get("ok") else 1
+
+    scored = score_pair(capture=_load_json(capture_path), labels=labels)
     receipt = build_blind_receipt(
         run_id=args.run_id,
         artifact_id=args.artifact_id,
         commit=args.commit,
         wheel_sha256=args.wheel_sha256,
         suite_digest=args.suite_digest,
-        capture_digest=sha256_file(Path(args.capture).resolve()),
+        capture_digest=sha256_file(capture_path),
         score=scored,
         schedule_digest=args.schedule_digest,
     )
     receipt["latency"] = scored.get("latency") or {}
-    out = Path(args.output).resolve()
-    if out.exists():
-        log.error("duplicate_blind_receipt")
-        return 1
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps({"ok": scored.get("ok"), "status": receipt["envelope"]["status"]}, sort_keys=True))

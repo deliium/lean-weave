@@ -307,10 +307,151 @@ def test_installed_capture_subprocess_stub(tmp_path):
     spec_path.write_text(json.dumps(spec), encoding="utf-8")
     out = tmp_path / "capture.json"
     python = shutil.which("python3") or "python3"
-    payload = capture.run_installed_capture(spec_path, out, python=python)
+    payload = capture.run_installed_capture(spec_path, out, python=python, allow_stub=True)
     assert payload["runtime_mode"] == "installed-wheel"
     assert len(payload["records"]) == 2
     assert payload["fixture_digest_before"] == payload["fixture_digest_after"]
+
+
+def test_installed_capture_rejects_stub_without_internal_seam(tmp_path):
+    spec = {"case_id": "c", "request": "r", "edit_target": "a.py", "arms": [{"arm": "v1", "worker_stub": "/nope"}]}
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    with pytest.raises(ValueError, match="worker_stub_not_release_capable"):
+        capture.run_installed_capture(spec_path, tmp_path / "out.json", python="python3")
+
+
+def test_expected_slots_cover_both_alternating_orders():
+    first = [(item["repeat"], item["ordinal"], item["arm"]) for item in capture.expected_slots("v1")]
+    second = [(item["repeat"], item["ordinal"], item["arm"]) for item in capture.expected_slots("v2")]
+    assert first == [
+        (1, 1, "v1"), (1, 2, "v2"),
+        (2, 1, "v2"), (2, 2, "v1"),
+        (3, 1, "v1"), (3, 2, "v2"),
+    ]
+    assert second[0][2] == "v2"
+    assert first != second
+    assert len(first) == 6
+
+
+def test_schedule_validation_requires_exact_case_set():
+    suite = _suite()
+    schedule = {
+        "schema": capture.SCHEDULE_SCHEMA,
+        "repeats": 3,
+        "cases": [
+            {"case_id": item["id"], "start_arm": "v1"} for item in suite["cases"]
+        ],
+    }
+    assert capture.validate_schedule(schedule, suite) == []
+    schedule["repeats"] = 2
+    assert "schedule_repeat_count" in capture.validate_schedule(schedule, suite)
+    schedule["repeats"] = 3
+    schedule["cases"].pop()
+    assert "schedule_case_set_mismatch" in capture.validate_schedule(schedule, suite)
+    schedule["cases"].append({"case_id": schedule["cases"][0]["case_id"], "start_arm": "v1"})
+    assert "schedule_duplicate_case" in capture.validate_schedule(schedule, suite)
+
+
+def test_capture_slots_and_parity():
+    records = [
+        {"repeat": repeat, "ordinal": ordinal, "arm": arm, "status": "ok", "spans": [], "context_bytes": 1}
+        for repeat, ordinal, arm in [
+            (1, 1, "v1"), (1, 2, "v2"),
+            (2, 1, "v2"), (2, 2, "v1"),
+            (3, 1, "v1"), (3, 2, "v2"),
+        ]
+    ]
+    assert capture.validate_capture_slots(records, "v1") == []
+    assert capture.compare_repeat_parity(records) == []
+    records[2]["context_bytes"] = 2
+    assert "capture_nondeterministic" in capture.compare_repeat_parity(records)
+    records.pop()
+    assert "pair_incomplete" in capture.validate_capture_slots(records, "v1")
+
+
+def _scheduled_fixture(tmp_path):
+    fixture = tmp_path / "fixture"
+    fixture.mkdir()
+    source = "def anchor():\n    return 1\n"
+    (fixture / "a.py").write_text(source, encoding="utf-8")
+    stub = tmp_path / "stub_worker.py"
+    stub.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "out = Path(sys.argv[2])\n"
+        "out.write_text(json.dumps({'status': 'ok', 'delivered_units': ["
+        "{'path': 'a.py', 'start_line': 1, 'end_line': 2, 'text': 'def anchor():\\n    return 1\\n'}"
+        "]}))\n",
+        encoding="utf-8",
+    )
+    suite = {
+        "schema": "lw-blind-suite-v1",
+        "cases": [{"id": "case-1", "repository": "repo-1"}],
+    }
+    suite_path = tmp_path / "suite.json"
+    suite_path.write_text(json.dumps(suite), encoding="utf-8")
+    schedule_path = tmp_path / "schedule.json"
+    schedule_path.write_text(
+        json.dumps(
+            {
+                "schema": capture.SCHEDULE_SCHEMA,
+                "repeats": 3,
+                "cases": [{"case_id": "case-1", "start_arm": "v1"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({"profile": "frozen"}), encoding="utf-8")
+    spec = {
+        "case_id": "case-1",
+        "request": "edit anchor",
+        "edit_target": "a.py",
+        "fixture_root": str(fixture),
+        "fixture_files": ["a.py"],
+        "worker_stub": str(stub),
+    }
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    return spec_path, suite_path, config_path, schedule_path
+
+
+def test_scheduled_capture_and_seal(tmp_path):
+    spec, suite, config, schedule = _scheduled_fixture(tmp_path)
+    cases = tmp_path / "cases"
+    with pytest.raises(ValueError, match="worker_stub_not_release_capable"):
+        capture.run_scheduled_capture(spec, suite, config, schedule, cases, python=shutil.which("python3"))
+    payload = capture.run_scheduled_capture(
+        spec, suite, config, schedule, cases, python=shutil.which("python3"), allow_stub=True
+    )
+    assert len(payload["records"]) == 6
+    assert payload["release_capable"] is False
+    index_path = tmp_path / "capture-index.json"
+    seal_path = tmp_path / "capture-seal.json"
+    index = capture.seal_capture_index(
+        cases_root=cases,
+        suite_path=suite,
+        schedule_path=schedule,
+        output=index_path,
+        seal_output=seal_path,
+        run_id="sha256:" + "1" * 64,
+        artifact_id="sha256:" + "2" * 64,
+    )
+    assert len(index["cases"]) == 1
+    seal = json.loads(seal_path.read_text(encoding="utf-8"))
+    assert seal["index_sha256"] == capture.sha256_file(index_path)
+    # Create-once behaviour.
+    with pytest.raises(FileExistsError):
+        capture.seal_capture_index(
+            cases_root=cases,
+            suite_path=suite,
+            schedule_path=schedule,
+            output=index_path,
+            seal_output=tmp_path / "other-seal.json",
+            run_id="sha256:" + "1" * 64,
+            artifact_id="sha256:" + "2" * 64,
+        )
 
 
 def test_symbol_recall_gate():
@@ -366,6 +507,261 @@ def test_symbol_recall_gate():
     assert scored["ok"] is False
     assert "recall_gate_failed" in scored["reason_codes"]
     assert scored["latency"]["count"] == 2
+
+
+def test_validate_suite_rejects_bad_labels():
+    suite = _suite()
+    labels = {
+        "cases": [
+            {
+                "id": item["id"],
+                "relevant_files": item["relevant_files"],
+                "required_dependencies": item["required_dependencies"],
+                "edit_anchor": item["edit_anchor"],
+            }
+            for item in suite["cases"]
+        ]
+    }
+    assert score.validate_suite(suite, labels) == []
+    missing = {"cases": labels["cases"][:-1]}
+    assert "label_case_set_mismatch" in score.validate_suite(suite, missing)
+    malformed = json.loads(json.dumps(labels))
+    del malformed["cases"][0]["edit_anchor"]
+    assert "edit_anchor_invalid" in score.validate_suite(suite, malformed)
+    duplicate = json.loads(json.dumps(labels))
+    duplicate["cases"][0]["relevant_files"] = ["a.py", "a.py"]
+    assert "duplicate_file_id" in score.validate_suite(suite, duplicate)
+
+
+def _write_scheduled_captures(tmp_path, suite, schedule):
+    cases = tmp_path / "cases"
+    cases.mkdir()
+    for item, slot in zip(suite["cases"], schedule["cases"]):
+        case_id = item["id"]
+        repo = item["repository"]
+        spans = [
+            {
+                "path": f"{repo}/a.py",
+                "start_line": 1,
+                "end_line": 2,
+                "text_digest": "sha256:" + "1" * 64,
+                "byte_len": 10,
+            },
+            {
+                "path": f"{repo}/b.py",
+                "start_line": 1,
+                "end_line": 3,
+                "text_digest": "sha256:" + "2" * 64,
+                "byte_len": 20,
+            },
+        ]
+        records = []
+        slots = sorted(
+            capture.expected_slots(slot["start_arm"]),
+            key=lambda item: (item["repeat"], item["ordinal"]),
+        )
+        for slot_item in slots:
+            records.append(
+                {
+                    "case_id": case_id,
+                    "arm": slot_item["arm"],
+                    "repeat": slot_item["repeat"],
+                    "ordinal": slot_item["ordinal"],
+                    "status": "ok",
+                    "spans": spans,
+                    "context_bytes": 30,
+                    "estimated_input_tokens": 30,
+                }
+            )
+        path = cases / f"{case_id}.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "schema": "lw-blind-capture-v1",
+                    "case_id": case_id,
+                    "records": records,
+                }
+            ),
+            encoding="utf-8",
+        )
+    return cases
+
+
+def _strict_score_fixture(tmp_path):
+    suite = _suite()
+    schedule = {
+        "schema": capture.SCHEDULE_SCHEMA,
+        "repeats": 3,
+        "cases": [
+            {"case_id": item["id"], "start_arm": "v1" if index % 2 == 0 else "v2"}
+            for index, item in enumerate(suite["cases"])
+        ],
+    }
+    suite_path = tmp_path / "suite.json"
+    suite_path.write_text(json.dumps(suite), encoding="utf-8")
+    schedule_path = tmp_path / "schedule.json"
+    schedule_path.write_text(json.dumps(schedule), encoding="utf-8")
+    labels = {
+        "cases": [
+            {
+                "id": item["id"],
+                "relevant_files": item["relevant_files"],
+                "required_dependencies": item["required_dependencies"],
+                "edit_anchor": item["edit_anchor"],
+                "dependency_heavy": item["dependency_heavy"],
+            }
+            for item in suite["cases"]
+        ]
+    }
+    labels_path = tmp_path / "labels.json"
+    labels_path.write_text(json.dumps(labels), encoding="utf-8")
+    cases = _write_scheduled_captures(tmp_path, suite, schedule)
+    index_path = tmp_path / "capture-index.json"
+    seal_path = tmp_path / "capture-seal.json"
+    capture.seal_capture_index(
+        cases_root=cases,
+        suite_path=suite_path,
+        schedule_path=schedule_path,
+        output=index_path,
+        seal_output=seal_path,
+        run_id="sha256:" + "a" * 64,
+        artifact_id="sha256:" + "b" * 64,
+    )
+    return suite_path, schedule_path, labels_path, cases, index_path, seal_path
+
+
+def test_validate_capture_index_and_score_index(tmp_path):
+    suite_path, schedule_path, labels_path, cases, index_path, seal_path = _strict_score_fixture(tmp_path)
+    suite = json.loads(suite_path.read_text(encoding="utf-8"))
+    schedule = json.loads(schedule_path.read_text(encoding="utf-8"))
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    errors, captures = score.validate_capture_index(
+        index,
+        suite_path=suite_path,
+        schedule_path=schedule_path,
+        evidence_root=tmp_path,
+    )
+    assert errors == []
+    assert len(captures) == 12
+    labels = json.loads(labels_path.read_text(encoding="utf-8"))
+    scored = score.score_index(captures, labels)
+    assert scored["ok"] is True, scored
+    assert scored["cases"] == 12
+    assert scored["arms"]["v1"]["repeats"] == 36
+
+    # Missing slot -> pair_incomplete.
+    first = cases / "case-00.json"
+    payload = json.loads(first.read_text(encoding="utf-8"))
+    payload["records"].pop()
+    first.write_text(json.dumps(payload), encoding="utf-8")
+    errors, _ = score.validate_capture_index(
+        index,
+        suite_path=suite_path,
+        schedule_path=schedule_path,
+        evidence_root=tmp_path,
+    )
+    assert "output_digest_mismatch" in errors or "pair_incomplete" in errors
+
+
+def test_score_cli_requires_sealed_verified_index(tmp_path):
+    suite_path, schedule_path, labels_path, cases, index_path, seal_path = _strict_score_fixture(tmp_path)
+    receipt = tmp_path / "blind-receipt.json"
+    score_out = tmp_path / "score.json"
+    args = [
+        "score",
+        "--capture",
+        str(index_path),
+        "--labels",
+        str(labels_path),
+        "--output",
+        str(receipt),
+        "--run-id",
+        "sha256:" + "a" * 64,
+        "--artifact-id",
+        "sha256:" + "b" * 64,
+        "--suite-digest",
+        score.sha256_file(suite_path),
+        "--schedule-digest",
+        score.sha256_file(schedule_path),
+        "--suite",
+        str(suite_path),
+        "--schedule",
+        str(schedule_path),
+        "--seal",
+        str(seal_path),
+        "--score-output",
+        str(score_out),
+        "--evidence-root",
+        str(tmp_path),
+        "--config-digest",
+        "sha256:" + "c" * 64,
+    ]
+    assert score.main(args) == 0, receipt.read_text(encoding="utf-8")
+    payload = json.loads(receipt.read_text(encoding="utf-8"))
+    assert set(payload["envelope"]["output_hashes"]) == {
+        "capture_index",
+        "capture_seal",
+        "score_result",
+    }
+    assert payload["envelope"]["config_digest"] == "sha256:" + "c" * 64
+    assert payload["envelope"]["status"] == "pass"
+    assert receipt.read_bytes().endswith(b"\n")
+
+    # Tampered capture bytes fail rehashing even with a valid seal.
+    target = cases / "case-01.json"
+    target.write_text(target.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    receipt2 = tmp_path / "blind-receipt-2.json"
+    score_out2 = tmp_path / "score-2.json"
+    args[args.index(str(receipt))] = str(receipt2)
+    args[args.index(str(score_out))] = str(score_out2)
+    assert score.main(args) == 1
+    failed = json.loads(receipt2.read_text(encoding="utf-8"))
+    assert failed["envelope"]["status"] == "fail"
+    assert "output_digest_mismatch" in failed["envelope"]["reason_codes"]
+
+
+def test_capture_index_seal_mismatch_rejected(tmp_path):
+    suite_path, schedule_path, labels_path, cases, index_path, seal_path = _strict_score_fixture(tmp_path)
+    seal = json.loads(seal_path.read_text(encoding="utf-8"))
+    seal["index_sha256"] = "sha256:" + "0" * 64
+    seal_path.write_text(json.dumps(seal), encoding="utf-8")
+    receipt = tmp_path / "blind-receipt.json"
+    assert (
+        score.main(
+            [
+                "score",
+                "--capture",
+                str(index_path),
+                "--labels",
+                str(labels_path),
+                "--output",
+                str(receipt),
+                "--run-id",
+                "sha256:" + "a" * 64,
+                "--artifact-id",
+                "sha256:" + "b" * 64,
+                "--suite-digest",
+                score.sha256_file(suite_path),
+                "--schedule-digest",
+                score.sha256_file(schedule_path),
+                "--suite",
+                str(suite_path),
+                "--schedule",
+                str(schedule_path),
+                "--seal",
+                str(seal_path),
+                "--score-output",
+                str(tmp_path / "score.json"),
+                "--evidence-root",
+                str(tmp_path),
+                "--config-digest",
+                "sha256:" + "c" * 64,
+            ]
+        )
+        == 1
+    )
+    payload = json.loads(receipt.read_text(encoding="utf-8"))
+    assert "holdout_invalid" in payload["envelope"]["reason_codes"]
 
 
 def test_retire_corpus_create_once(tmp_path):
