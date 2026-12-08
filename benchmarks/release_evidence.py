@@ -39,6 +39,40 @@ SCHEMA_RELEASE_DECISION = "lw-release-decision-v1"
 
 STAGE_ORDER = ("offline", "blind", "live")
 STAGE_DIGEST_FIELDS = ("config_digest", "dataset_digest", "schedule_digest")
+OFFLINE_BASE_OUTPUTS = frozenset(
+    {
+        "source_report",
+        "collection_ledger",
+        "ledger",
+        "required_nodes",
+        "installed_report",
+        "installed_comparison",
+        "installed_smoke",
+        "installed_verification_before",
+        "installed_verification_after",
+        "workflow_thresholds",
+    }
+)
+OFFLINE_NAMESPACE_ROLES = frozenset(
+    {
+        "collect",
+        "source-pytest",
+        "installed-smoke",
+        "installed-matrix",
+        "installed-compare",
+    }
+)
+OFFLINE_NAMESPACE_OUTPUTS = frozenset(
+    f"network_namespace:{role}" for role in OFFLINE_NAMESPACE_ROLES
+)
+BLIND_REQUIRED_OUTPUTS = frozenset(
+    {"capture_index", "capture_seal", "score_result"}
+)
+REQUIRED_STAGE_OUTPUTS = {
+    "offline": OFFLINE_BASE_OUTPUTS | OFFLINE_NAMESPACE_OUTPUTS,
+    "blind": BLIND_REQUIRED_OUTPUTS,
+    "live": frozenset(),
+}
 
 DRIVER_RELATIVE = "benchmarks/release_evidence.py"
 FULL_OID_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -130,6 +164,13 @@ def _load_json(path: Path) -> dict[str, Any]:
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("json_root_not_object")
+    return raw
+
+
+def _load_json_list(path: Path) -> list[Any]:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise ValueError("json_root_not_list")
     return raw
 
 
@@ -432,6 +473,20 @@ def _validate_build_inputs_strict(inputs: Mapping[str, Any]) -> None:
     if environment.get("source_date_epoch") not in {"commit_author_time"}:
         raise ValueError("build_inputs_environment_invalid")
     _validate_wheelhouse(inputs)
+
+
+def _build_inputs_identity(inputs: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the normalized identity copied into an artifact binding."""
+
+    return {
+        "tool_sha256": dict(inputs["tool_sha256"]),
+        "build_constraints_sha256": str(inputs["build_constraints_sha256"]),
+        "wheelhouse_sha256": dict(inputs["wheelhouse_sha256"]),
+        "wheel_filename": str(inputs["wheel_filename"]),
+        "build_requirement": str(inputs["build_requirement"]),
+        "build_requirement_wheel": str(inputs["build_requirement_wheel"]),
+        "environment": dict(inputs["environment"]),
+    }
 
 
 def _load_build_inputs(path: Path, *, strict: bool = False) -> dict[str, Any]:
@@ -949,15 +1004,7 @@ def bind_artifact(
         "build_proof_raw_digest": sha256_file(proof_path),
         "preserved_relative_root": list(references),
         "build_inputs_digest": inputs_digest,
-        "build_inputs_identity": {
-            "tool_sha256": dict(inputs["tool_sha256"]),
-            "build_constraints_sha256": str(inputs["build_constraints_sha256"]),
-            "wheelhouse_sha256": dict(inputs["wheelhouse_sha256"]),
-            "wheel_filename": expected_name,
-            "build_requirement": str(inputs["build_requirement"]),
-            "build_requirement_wheel": str(inputs["build_requirement_wheel"]),
-            "environment": dict(inputs["environment"]),
-        },
+        "build_inputs_identity": _build_inputs_identity(inputs),
     }
     artifact_id = canonical_digest(body)
     return {**body, "artifact_id": artifact_id}
@@ -1087,14 +1134,11 @@ def verify_artifact_binding(
         else:
             if sha256_file(build_inputs_path) != inputs_digest:
                 errors.append(REASON_BINDING_MISMATCH)
-            identity = manifest.get("build_inputs_identity") or {}
-            if identity.get("tool_sha256") != dict(inputs["tool_sha256"]):
-                errors.append(REASON_BINDING_MISMATCH)
-            if identity.get("build_requirement") != str(inputs["build_requirement"]):
+            identity = manifest.get("build_inputs_identity")
+            if not isinstance(identity, Mapping) or dict(identity) != _build_inputs_identity(inputs):
                 errors.append(REASON_BINDING_MISMATCH)
     elif require_release_provenance:
-        if not isinstance(inputs_digest, str) or not inputs_digest:
-            errors.append(REASON_BINDING_INCOMPLETE)
+        errors.append(REASON_BINDING_INCOMPLETE)
     result = {
         "ok": not errors,
         "artifact_id": expected_id,
@@ -1593,14 +1637,46 @@ def _load_policy(path: Path) -> dict[str, Any]:
         errors.append("policy_revision_missing")
     if policy.get("live") not in {"optional", "required"}:
         errors.append("policy_live_invalid")
+    if not isinstance(policy.get("custodian_pubkey"), str) or not policy.get("custodian_pubkey"):
+        errors.append("policy_custodian_pubkey_missing")
+    fingerprint = policy.get("custodian_key_fingerprint")
+    if not _is_sha256(fingerprint):
+        errors.append("policy_custodian_fingerprint_invalid")
+    if not isinstance(policy.get("custodian_approval_id"), str) or not policy.get(
+        "custodian_approval_id"
+    ):
+        errors.append("policy_custodian_approval_missing")
+    if not isinstance(policy.get("openssl"), str) or not policy.get("openssl"):
+        errors.append("policy_openssl_missing")
     if errors:
         raise ValueError(",".join(errors))
     return policy
 
 
+def _validate_policy_binding(
+    preregistration: Mapping[str, Any], policy: Mapping[str, Any]
+) -> list[str]:
+    errors: list[str] = []
+    if preregistration.get("policy_owner") != policy.get("owner"):
+        errors.append(REASON_PREREGISTRATION_INVALID)
+    if preregistration.get("policy_approval_id") != policy.get("approval_id"):
+        errors.append(REASON_PREREGISTRATION_INVALID)
+    custodian = preregistration.get("custodian")
+    if not isinstance(custodian, Mapping):
+        errors.append(REASON_PREREGISTRATION_INVALID)
+        return errors
+    if custodian.get("key_fingerprint") != policy.get("custodian_key_fingerprint"):
+        errors.append(REASON_PREREGISTRATION_INVALID)
+    if custodian.get("approval_id") != policy.get("custodian_approval_id"):
+        errors.append(REASON_PREREGISTRATION_INVALID)
+    return errors
+
+
 def _validate_preregistration(prereg: Mapping[str, Any]) -> list[dict[str, Any]]:
     stages = prereg.get("stages")
     if not isinstance(stages, list) or len(stages) != len(STAGE_ORDER):
+        raise ValueError("preregistration_invalid")
+    if not isinstance(prereg.get("run_nonce"), str) or not prereg.get("run_nonce"):
         raise ValueError("preregistration_invalid")
     ordered: list[dict[str, Any]] = []
     for index, stage in enumerate(stages):
@@ -1619,18 +1695,23 @@ def _validate_preregistration(prereg: Mapping[str, Any]) -> list[dict[str, Any]]
             or len(set(outputs)) != len(outputs)
         ):
             raise ValueError("preregistration_invalid")
-        if expected_id != "live" and not outputs:
+        if set(outputs) != set(REQUIRED_STAGE_OUTPUTS[expected_id]):
             raise ValueError("preregistration_invalid")
         for digest_key in STAGE_DIGEST_FIELDS:
-            if not re.fullmatch(r"sha256:[0-9a-f]{64}", str(stage[digest_key])):
+            if not _is_sha256(stage.get(digest_key)):
                 raise ValueError("preregistration_invalid")
         if expected_id == "offline":
-            if not isinstance(stage.get("required_nodes_digest"), str):
+            for key in ("required_nodes", "thresholds"):
+                if not isinstance(stage.get(key), str) or not stage.get(key):
+                    raise ValueError("preregistration_invalid")
+            if not _is_sha256(stage.get("required_nodes_digest")):
+                raise ValueError("preregistration_invalid")
+            if not _is_sha256(stage.get("thresholds_digest")):
                 raise ValueError("preregistration_invalid")
         if expected_id == "blind":
-            if not isinstance(stage.get("capture_commitment"), str):
+            if not _is_sha256(stage.get("capture_commitment")):
                 raise ValueError("preregistration_invalid")
-            if not isinstance(stage.get("oracle_commitment"), str):
+            if not _is_sha256(stage.get("oracle_commitment")):
                 raise ValueError("preregistration_invalid")
         ordered.append(dict(stage))
     owner = prereg.get("policy_owner")
@@ -1728,11 +1809,14 @@ def validate_run(
         errors.append(REASON_RUN_IDENTITY_MISMATCH)
     if pin.get("schema") != SCHEMA_RUN_ID_PIN:
         errors.append(REASON_RUN_PIN_MISSING)
+    if run.get("source_tree") != "clean":
+        errors.append(REASON_SOURCE_TREE_DIRTY)
     try:
         stages = _validate_preregistration(preregistration)
     except ValueError:
         errors.append(REASON_PREREGISTRATION_INVALID)
         return context
+    errors.extend(_validate_policy_binding(preregistration, policy))
     policy_digest = sha256_file(policy_path)
     prereg_digest = sha256_file(preregistration_path)
     manifest_digest = sha256_file(manifest_path)
@@ -1769,6 +1853,10 @@ def validate_run(
         errors.append(REASON_RUN_IDENTITY_MISMATCH)
     if run.get("policy_digest") != policy_digest:
         errors.append(REASON_RUN_IDENTITY_MISMATCH)
+    if run.get("manifest_digest") != manifest_digest:
+        errors.append(REASON_RUN_IDENTITY_MISMATCH)
+    if run.get("preregistration_digest") != prereg_digest:
+        errors.append(REASON_RUN_IDENTITY_MISMATCH)
     if preregistration.get("policy_digest") not in {None, policy_digest}:
         errors.append(REASON_RUN_IDENTITY_MISMATCH)
     if preregistration.get("policy_owner") != policy.get("owner"):
@@ -1779,7 +1867,10 @@ def validate_run(
         errors.append(REASON_PREREGISTRATION_INVALID)
     prereg_dir = preregistration_path.parent
     for stage in stages:
-        for key in STAGE_DIGEST_FIELDS:
+        digest_keys = list(STAGE_DIGEST_FIELDS)
+        if stage.get("id") == "offline":
+            digest_keys.extend(("required_nodes_digest", "thresholds_digest"))
+        for key in digest_keys:
             try:
                 observed = _stage_file_digest(prereg_dir, stage, key)
             except ValueError:
@@ -1800,6 +1891,7 @@ def validate_run(
             "preregistration_digest": prereg_digest,
             "manifest_digest": manifest_digest,
             "build_inputs_digest": inputs_digest,
+            "source_tree": run.get("source_tree"),
             "stages": stages,
             "stage_outputs": _expected_stage_outputs(stages),
         }
@@ -1872,8 +1964,19 @@ def freeze_run(
         )
         if not binding["ok"]:
             raise ValueError(REASON_BINDING_MISMATCH)
-        _load_policy(policy_path)
+        policy = _load_policy(policy_path)
         stages = _validate_preregistration(prereg)
+        binding_errors = _validate_policy_binding(prereg, policy)
+        if binding_errors:
+            raise ValueError(binding_errors[0])
+        prereg_dir = preregistration_path.parent
+        for stage in stages:
+            digest_keys = list(STAGE_DIGEST_FIELDS)
+            if stage.get("id") == "offline":
+                digest_keys.extend(("required_nodes_digest", "thresholds_digest"))
+            for key in digest_keys:
+                if _stage_file_digest(prereg_dir, stage, key) != stage[key]:
+                    raise ValueError(REASON_PREREGISTRATION_INVALID)
         policy_digest = sha256_file(policy_path)
         prereg.setdefault("run_nonce", run_nonce or uuid.uuid4().hex)
         payload, run_id = build_run_identity(
@@ -2056,15 +2159,24 @@ def validate_matrix_report(path: Path) -> list[str]:
         if not isinstance(variant, str) or not isinstance(case_id, str):
             errors.append(REASON_SCHEDULE_INCOMPLETE)
             continue
-        if not isinstance(repetition, int):
+        if not isinstance(repetition, int) or repetition not in {1, 2, 3}:
             errors.append(REASON_SCHEDULE_INCOMPLETE)
             continue
         variants.add(variant)
         slots.setdefault((case_id, repetition), set()).add(variant)
-    if not {"v1", "v2"} <= variants:
+    if variants != {"v1", "v2"}:
+        errors.append(REASON_SCHEDULE_INCOMPLETE)
+    if not slots:
         errors.append(REASON_SCHEDULE_INCOMPLETE)
     for pair in slots.values():
-        if pair != variants:
+        if pair != {"v1", "v2"}:
+            errors.append(REASON_SCHEDULE_INCOMPLETE)
+            break
+    case_repetitions: dict[str, set[int]] = {}
+    for case_id, repetition in slots:
+        case_repetitions.setdefault(case_id, set()).add(repetition)
+    for repetitions in case_repetitions.values():
+        if repetitions != {1, 2, 3}:
             errors.append(REASON_SCHEDULE_INCOMPLETE)
             break
     return list(dict.fromkeys(errors))
@@ -2087,8 +2199,23 @@ def validate_comparison_report(path: Path) -> list[str]:
     if not isinstance(payload.get("pairs"), int) or int(payload["pairs"]) <= 0:
         errors.append(REASON_SCHEDULE_INCOMPLETE)
     variants = {payload.get("baseline_variant"), payload.get("candidate_variant")}
-    if not {"v1", "v2"} <= variants:
+    if variants != {"v1", "v2"}:
         errors.append(REASON_SCHEDULE_INCOMPLETE)
+    for key in ("baseline_correct", "candidate_correct"):
+        if not isinstance(payload.get(key), int):
+            errors.append(REASON_SCHEDULE_INCOMPLETE)
+    gates = payload.get("gates")
+    if not isinstance(gates, list) or not gates:
+        errors.append(REASON_SCHEDULE_INCOMPLETE)
+    else:
+        for gate in gates:
+            if not isinstance(gate, Mapping):
+                errors.append(REASON_SCHEDULE_INCOMPLETE)
+                continue
+            if gate.get("status") != "passed":
+                errors.append(REASON_OFFLINE_FAILED)
+            if not gate.get("metric") or not gate.get("provenance"):
+                errors.append(REASON_SCHEDULE_INCOMPLETE)
     metrics = payload.get("metrics") or {}
     if not isinstance(metrics, Mapping):
         errors.append(REASON_SCHEDULE_INCOMPLETE)
@@ -2105,6 +2232,97 @@ def validate_verification_report(path: Path) -> list[str]:
     if payload.get("ok") is not True:
         return [REASON_OFFLINE_FAILED]
     return []
+
+
+def _validate_offline_outputs(
+    *,
+    outputs: Mapping[str, Path],
+    stage_expectation: Mapping[str, Any],
+) -> list[str]:
+    errors: list[str] = []
+    required_path = outputs.get("required_nodes")
+    ledger_path = outputs.get("ledger")
+    collection_path = outputs.get("collection_ledger")
+    thresholds_path = outputs.get("workflow_thresholds")
+    if required_path is None or ledger_path is None or collection_path is None:
+        return [REASON_SCHEDULE_INCOMPLETE]
+    if thresholds_path is None:
+        return [REASON_SCHEDULE_INCOMPLETE]
+    try:
+        required_nodes = _load_json_list(required_path)
+    except (ValueError, OSError):
+        return [REASON_SCHEDULE_INCOMPLETE]
+    if sha256_file(required_path) != stage_expectation.get("required_nodes_digest"):
+        errors.append(REASON_PREREGISTRATION_INVALID)
+    if sha256_file(thresholds_path) != stage_expectation.get("thresholds_digest"):
+        errors.append(REASON_PREREGISTRATION_INVALID)
+    errors.extend(
+        _ledger_covers_required(
+            ledger_path=ledger_path,
+            required_nodes=required_nodes,
+            collection_path=collection_path,
+        )
+    )
+    for role, validator in (
+        ("installed_report", validate_matrix_report),
+        ("installed_comparison", validate_comparison_report),
+        ("installed_smoke", validate_verification_report),
+        ("installed_verification_before", validate_verification_report),
+        ("installed_verification_after", validate_verification_report),
+    ):
+        path = outputs.get(role)
+        if path is None:
+            errors.append(REASON_SCHEDULE_INCOMPLETE)
+        else:
+            errors.extend(validator(path))
+    return list(dict.fromkeys(errors))
+
+
+def _validate_blind_outputs(
+    *,
+    outputs: Mapping[str, Path],
+    context: Mapping[str, Any],
+    stage_expectation: Mapping[str, Any],
+) -> list[str]:
+    errors: list[str] = []
+    index_path = outputs.get("capture_index")
+    seal_path = outputs.get("capture_seal")
+    score_path = outputs.get("score_result")
+    if index_path is None or seal_path is None or score_path is None:
+        return [REASON_RECEIPT_MISMATCH]
+    try:
+        seal = _load_json(seal_path)
+        score = _load_json(score_path)
+    except (ValueError, OSError):
+        return [REASON_RECEIPT_MISMATCH]
+    if seal.get("schema") != "lw-blind-capture-seal-v1":
+        errors.append(REASON_RECEIPT_MISMATCH)
+    if seal.get("synthetic") is True:
+        errors.append(REASON_HOLDOUT_INVALID)
+    if seal.get("index_sha256") != sha256_file(index_path):
+        errors.append(REASON_RECEIPT_MISMATCH)
+    if seal.get("run_id") != context.get("run_id"):
+        errors.append(REASON_RECEIPT_MISMATCH)
+    if seal.get("artifact_id") != context.get("artifact_id"):
+        errors.append(REASON_RECEIPT_MISMATCH)
+    if seal.get("suite_digest") != stage_expectation.get("dataset_digest"):
+        errors.append(REASON_HOLDOUT_INVALID)
+    if seal.get("schedule_digest") != stage_expectation.get("schedule_digest"):
+        errors.append(REASON_HOLDOUT_INVALID)
+    if score.get("schema") != "lw-blind-score-v1":
+        errors.append(REASON_RECEIPT_MISMATCH)
+    if score.get("ok") is not True:
+        errors.append(REASON_OFFLINE_FAILED)
+    if score.get("suite_digest") != stage_expectation.get("dataset_digest"):
+        errors.append(REASON_HOLDOUT_INVALID)
+    if score.get("schedule_digest") != stage_expectation.get("schedule_digest"):
+        errors.append(REASON_HOLDOUT_INVALID)
+    if score.get("reason_codes"):
+        errors.append(REASON_OFFLINE_FAILED)
+    gates = score.get("gates")
+    if not isinstance(gates, Mapping) or not gates or not all(bool(value) for value in gates.values()):
+        errors.append(REASON_OFFLINE_FAILED)
+    return list(dict.fromkeys(errors))
 
 
 def validate_receipt(
@@ -2134,6 +2352,10 @@ def validate_receipt(
     stage_expectation = next(
         (item for item in context.get("stages") or [] if item.get("id") == stage), {}
     )
+    if envelope.get("runner_mode") != stage_expectation.get("runner_mode"):
+        errors.append(REASON_RECEIPT_MISMATCH)
+    if envelope.get("source_tree") != context.get("source_tree"):
+        errors.append(REASON_SOURCE_TREE_DIRTY)
     for key in STAGE_DIGEST_FIELDS:
         if envelope.get(key) != stage_expectation.get(key):
             errors.append(REASON_RECEIPT_MISMATCH)
@@ -2148,6 +2370,7 @@ def validate_receipt(
         errors.append(REASON_RECEIPT_MISMATCH)
     if not expected_roles and set(hashes) != set(paths):
         errors.append(REASON_RECEIPT_MISMATCH)
+    resolved_outputs: dict[str, Path] = {}
     for role in sorted(set(hashes) | set(paths)):
         relative = paths.get(role)
         digest = hashes.get(role)
@@ -2162,6 +2385,7 @@ def validate_receipt(
         if not target.is_file() or target.is_symlink():
             errors.append(REASON_OUTPUT_MISSING)
             continue
+        resolved_outputs[role] = target
         if sha256_file(target) != digest:
             errors.append(REASON_OUTPUT_DIGEST_MISMATCH)
         if role == "capture_index":
@@ -2186,6 +2410,31 @@ def validate_receipt(
                     continue
                 if not nested_path.is_file() or sha256_file(nested_path) != nested_hash:
                     errors.append(REASON_OUTPUT_DIGEST_MISMATCH)
+    if stage == "offline":
+        errors.extend(
+            _validate_offline_outputs(
+                outputs=resolved_outputs, stage_expectation=stage_expectation
+            )
+        )
+        if receipt.get("required_nodes_digest") != stage_expectation.get(
+            "required_nodes_digest"
+        ):
+            errors.append(REASON_RECEIPT_MISMATCH)
+        if receipt.get("thresholds_digest") != stage_expectation.get("thresholds_digest"):
+            errors.append(REASON_RECEIPT_MISMATCH)
+        exits = receipt.get("exits")
+        if not isinstance(exits, Mapping) or any(
+            exits.get(key) != 0 for key in ("installed_comparison", "installed_smoke")
+        ):
+            errors.append(REASON_OFFLINE_FAILED)
+    elif stage == "blind":
+        errors.extend(
+            _validate_blind_outputs(
+                outputs=resolved_outputs,
+                context=context,
+                stage_expectation=stage_expectation,
+            )
+        )
     return {"ok": not errors, "errors": list(dict.fromkeys(errors)), "receipt": receipt}
 
 
@@ -2366,12 +2615,20 @@ def cmd_offline(args: argparse.Namespace) -> int:
         ("installed_smoke", args.installed_smoke),
         ("installed_verification_before", args.installed_verification_before),
         ("installed_verification_after", args.installed_verification_after),
+        ("workflow_thresholds", args.installed_thresholds),
     ):
         if value:
             outputs[role] = Path(value).resolve()
 
     collection_path = outputs.get("collection_ledger")
     required_path = outputs.get("required_nodes")
+    threshold_path = outputs.get("workflow_thresholds")
+    offline_stage = {}
+    if context is not None:
+        offline_stage = next(
+            (item for item in context.get("stages") or [] if item.get("id") == "offline"),
+            {},
+        )
     if args.required_nodes_missing:
         status = "fail"
         reason_codes.append(REASON_REQUIRED_NODE_MISSING)
@@ -2397,6 +2654,18 @@ def cmd_offline(args: argparse.Namespace) -> int:
                     collection_path=collection_path,
                 )
             )
+        if context is not None:
+            if sha256_file(required_path) != offline_stage.get("required_nodes_digest"):
+                status = "fail"
+                reason_codes.append(REASON_PREREGISTRATION_INVALID)
+            if threshold_path is None or sha256_file(threshold_path) != offline_stage.get(
+                "thresholds_digest"
+            ):
+                status = "fail"
+                reason_codes.append(REASON_PREREGISTRATION_INVALID)
+    elif context is not None:
+        status = "fail"
+        reason_codes.append(REASON_REQUIRED_NODE_MISSING)
 
     namespace_records: dict[str, Any] = {}
     for spec in args.namespace_observation or []:
@@ -2424,7 +2693,17 @@ def cmd_offline(args: argparse.Namespace) -> int:
         if not observation["ok"]:
             status = "fail"
             reason_codes.extend(observation.get("errors") or [NAMESPACE_REASON_UNAVAILABLE])
-    if args.require_network_namespace and not namespace_records:
+    if context is not None:
+        expected_namespace_roles = {
+            role
+            for role in offline_stage.get("outputs") or []
+            if role.startswith("network_namespace:")
+        }
+        for role in sorted(expected_namespace_roles):
+            if role.removeprefix("network_namespace:") not in namespace_records:
+                status = "fail"
+                reason_codes.append(NAMESPACE_REASON_UNAVAILABLE)
+    if (context is not None or args.require_network_namespace) and not namespace_records:
         status = "fail"
         reason_codes.append(NAMESPACE_REASON_UNAVAILABLE)
 
@@ -2532,7 +2811,15 @@ def cmd_offline(args: argparse.Namespace) -> int:
                     ),
                     None,
                 ),
-                "source_tree": "clean",
+                "runner_mode": next(
+                    (
+                        stage.get("runner_mode")
+                        for stage in context.get("stages") or []
+                        if stage.get("id") == "offline"
+                    ),
+                    "source+installed",
+                ),
+                "source_tree": context.get("source_tree") or "clean",
             }
         )
         expected_roles = set(
@@ -2560,7 +2847,16 @@ def cmd_offline(args: argparse.Namespace) -> int:
         "envelope": envelope,
         "source_runtime": "source-regression",
         "installed_runtime": "installed-wheel",
-        "required_nodes_digest": args.required_nodes_digest,
+        "required_nodes_digest": (
+            sha256_file(required_path) if required_path is not None else args.required_nodes_digest
+        ),
+        "thresholds_digest": (
+            sha256_file(threshold_path) if threshold_path is not None else None
+        ),
+        "exits": {
+            "installed_comparison": args.installed_comparison_exit,
+            "installed_smoke": args.installed_smoke_exit,
+        },
         "namespace_observations": namespace_records,
         "release_bound": bool(context),
     }
@@ -2821,6 +3117,21 @@ def decide_release(
                 freeze_ok = custody["ok"]
                 if not freeze_ok:
                     issues.extend(custody["errors"])
+                if freeze_ok:
+                    try:
+                        freeze_payload = _load_json(freeze_path)
+                    except (ValueError, OSError):
+                        freeze_payload = {}
+                    expected_freeze = _build_freeze_payload(
+                        run=context.get("run") or {},
+                        preregistration=context.get("preregistration") or {},
+                        policy_digest=str(context.get("policy_digest") or ""),
+                        stages=context.get("stages") or [],
+                        captured_at=freeze_payload.get("captured_at"),
+                    )
+                    if freeze_payload != expected_freeze:
+                        freeze_ok = False
+                        issues.append("freeze_payload_mismatch")
         else:
             issues.append("freeze_signature_missing")
         if not freeze_ok:
@@ -3126,6 +3437,7 @@ def build_parser() -> argparse.ArgumentParser:
     offline.add_argument("--installed-smoke", default=None)
     offline.add_argument("--installed-verification-before", default=None)
     offline.add_argument("--installed-verification-after", default=None)
+    offline.add_argument("--installed-thresholds", default=None)
     offline.add_argument("--installed-comparison-exit", type=int, default=None)
     offline.add_argument("--installed-smoke-exit", type=int, default=None)
     offline.add_argument("--config-digest", default=None)

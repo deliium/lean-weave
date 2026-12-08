@@ -17,22 +17,51 @@ def _suite(n_cases: int = 12, heavy: int = 8, repos: int = 3) -> dict:
     cases = []
     for index in range(n_cases):
         repo = f"repo-{index % repos}"
-        item = {
-            "id": f"case-{index:02d}",
-            "repository": repo,
-            "dependency_heavy": index < heavy,
-            "relevant_files": [f"{repo}/a.py", f"{repo}/b.py"],
-            "relevant_symbols": [],
-            "required_dependencies": [
-                {"path": f"{repo}/a.py", "start_line": 1, "end_line": 2},
-                {"path": f"{repo}/b.py", "start_line": 1, "end_line": 3},
-            ]
-            if index < heavy
-            else [{"path": f"{repo}/a.py", "start_line": 1, "end_line": 1}],
-            "edit_anchor": {"path": f"{repo}/a.py", "start_line": 1, "end_line": 1},
-        }
-        cases.append(item)
-    return {"schema": score.SCHEMA_FREEZE, "cases": cases}
+        files = [f"{repo}/a.py", f"{repo}/b.py"]
+        cases.append(
+            {
+                "id": f"case-{index:02d}",
+                "repository": repo,
+                "snapshot": {
+                    "commit": f"{index % repos:040x}",
+                    "tree": f"{index % repos + 100:040x}",
+                    "inventory_digest": score.sha256_bytes(repo.encode("utf-8")),
+                    "origin": f"https://example.test/{repo}",
+                },
+                "stratum": ["retrieval", "dependency", "edit"][index % 3],
+                "dependency_heavy": index < heavy,
+                "relevant_files": files,
+                "relevant_symbols": [
+                    {
+                        "path": f"{repo}/a.py",
+                        "qualified_name": f"symbol_{index}",
+                        "definition_start_line": 1,
+                        "end_line": 2,
+                    }
+                ],
+                "required_dependencies": [
+                    {"path": f"{repo}/a.py", "start_line": 1, "end_line": 2},
+                    {"path": f"{repo}/b.py", "start_line": 1, "end_line": 3},
+                ]
+                if index < heavy
+                else [{"path": f"{repo}/a.py", "start_line": 1, "end_line": 1}],
+                "edit_anchor": {"path": f"{repo}/a.py", "start_line": 1, "end_line": 1},
+                "file_digests": {
+                    path: score.sha256_bytes(path.encode("utf-8")) for path in files
+                },
+                "file_line_counts": {path: 10 for path in files},
+            }
+        )
+    return {
+        "schema": "lw-blind-suite-v1",
+        "attestations": {
+            "origin": "invented-public-fixtures",
+            "license": "test-only",
+            "independence": "independent-author-and-reviewer",
+            "review": "reviewed-by-test-suite",
+        },
+        "cases": cases,
+    }
 
 
 def test_validate_suite_thresholds():
@@ -44,7 +73,7 @@ def test_validate_suite_thresholds():
     empty["cases"][0]["relevant_files"] = []
     empty["cases"][0]["required_dependencies"] = []
     empty["cases"][0]["dependency_heavy"] = False
-    assert "empty_denominator" in score.validate_suite(empty)
+    assert "empty_file_denominator" in score.validate_suite(empty)
 
 
 def test_capture_rejects_oracle_keys(tmp_path):
@@ -251,10 +280,9 @@ def test_blind_receipt_create_once(tmp_path):
         "--schedule-digest",
         "sha256:" + "e" * 64,
     ]
-    assert score.main(args) == 0
-    assert out.is_file()
-    # Duplicate output path must fail closed.
-    assert score.main(args) == 1
+    # Legacy single-pair scoring is no longer release-capable.
+    assert score.main(args) == 2
+    assert not out.exists()
 
 
 def test_installed_capture_subprocess_stub(tmp_path):
@@ -321,6 +349,22 @@ def test_installed_capture_rejects_stub_without_internal_seam(tmp_path):
         capture.run_installed_capture(spec_path, tmp_path / "out.json", python="python3")
 
 
+def test_scheduled_release_capture_requires_verified_wheel(tmp_path):
+    spec_path, suite, config, schedule = _scheduled_fixture(tmp_path)
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    spec.pop("worker_stub")
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    with pytest.raises(ValueError, match="installed_wheel_unverified"):
+        capture.run_scheduled_capture(
+            spec_path,
+            suite,
+            config,
+            schedule,
+            tmp_path / "cases",
+            python=shutil.which("python3"),
+        )
+
+
 def test_expected_slots_cover_both_alternating_orders():
     first = [(item["repeat"], item["ordinal"], item["arm"]) for item in capture.expected_slots("v1")]
     second = [(item["repeat"], item["ordinal"], item["arm"]) for item in capture.expected_slots("v2")]
@@ -380,7 +424,12 @@ def _scheduled_fixture(tmp_path):
         "import json, sys\n"
         "from pathlib import Path\n"
         "out = Path(sys.argv[2])\n"
-        "out.write_text(json.dumps({'status': 'ok', 'delivered_units': ["
+        "messages = [{'role': 'user', 'content': 'def anchor():\\n    return 1'}]\n"
+        "canonical = len(json.dumps({'messages': messages}, sort_keys=True, "
+        "separators=(',', ':'), ensure_ascii=True).encode('utf-8'))\n"
+        "out.write_text(json.dumps({'status': 'ok', 'messages': messages, "
+        "'canonical_message_bytes': canonical, 'estimated_input_tokens': canonical + 64, "
+        "'delivered_units': ["
         "{'path': 'a.py', 'start_line': 1, 'end_line': 2, 'text': 'def anchor():\\n    return 1'}"
         "]}))\n",
         encoding="utf-8",
@@ -420,26 +469,29 @@ def _scheduled_fixture(tmp_path):
 def _namespace_observations(tmp_path):
     observations = {}
     for arm in ("v1", "v2"):
-        path = tmp_path / f"ns-{arm}.json"
-        path.write_text(
-            json.dumps(
-                {
-                    "role": f"capture:{arm}",
-                    "launcher_digest": "sha256:" + "a" * 64,
-                    "parent_namespace": "net:[1]",
-                    "child_namespace": "net:[2]",
-                    "external_interfaces": [],
-                    "external_routes": [],
-                    "parent_listener_reachable": False,
-                    "cache_ownership_compatible": True,
-                    "private_scratch": True,
-                    "credentials_present": False,
-                    "workload_exit": 0,
-                }
-            ),
-            encoding="utf-8",
-        )
-        observations[f"capture:{arm}"] = path
+        for repeat in (1, 2, 3):
+            for ordinal in (1, 2):
+                role = f"capture:{arm}:r{repeat}:o{ordinal}"
+                path = tmp_path / f"ns-{arm}-r{repeat}-o{ordinal}.json"
+                path.write_text(
+                    json.dumps(
+                        {
+                            "role": role,
+                            "launcher_digest": "sha256:" + "a" * 64,
+                            "parent_namespace": "net:[1]",
+                            "child_namespace": f"net:[{repeat}{ordinal}]",
+                            "external_interfaces": [],
+                            "external_routes": [],
+                            "parent_listener_reachable": False,
+                            "cache_ownership_compatible": True,
+                            "private_scratch": True,
+                            "credentials_present": False,
+                            "workload_exit": 0,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                observations[role] = path
     return observations
 
 
@@ -490,6 +542,7 @@ def test_scheduled_capture_and_seal(tmp_path):
         seal_output=seal_path,
         run_id="sha256:" + "1" * 64,
         artifact_id="sha256:" + "2" * 64,
+        allow_synthetic=True,
     )
     assert len(index["cases"]) == 1
     seal = json.loads(seal_path.read_text(encoding="utf-8"))
@@ -504,6 +557,7 @@ def test_scheduled_capture_and_seal(tmp_path):
             seal_output=tmp_path / "other-seal.json",
             run_id="sha256:" + "1" * 64,
             artifact_id="sha256:" + "2" * 64,
+            allow_synthetic=True,
         )
 
 
@@ -569,8 +623,10 @@ def test_validate_suite_rejects_bad_labels():
             {
                 "id": item["id"],
                 "relevant_files": item["relevant_files"],
+                "relevant_symbols": item["relevant_symbols"],
                 "required_dependencies": item["required_dependencies"],
                 "edit_anchor": item["edit_anchor"],
+                "dependency_heavy": item["dependency_heavy"],
             }
             for item in suite["cases"]
         ]
@@ -586,7 +642,48 @@ def test_validate_suite_rejects_bad_labels():
     assert "duplicate_file_id" in score.validate_suite(suite, duplicate)
 
 
-def _write_scheduled_captures(tmp_path, suite, schedule):
+def test_validate_suite_rejects_missing_snapshot_and_attestations():
+    suite = _suite()
+    del suite["attestations"]
+    suite["cases"][0].pop("snapshot")
+    errors = score.validate_suite(suite)
+    assert "attestations_missing" in errors
+    assert "snapshot_invalid" in errors
+
+
+def test_rank_all_delivered_files_before_relevance():
+    spans = [
+        {"path": "b.py", "start_line": 1, "end_line": 1},
+        {"path": "a.py", "start_line": 1, "end_line": 1},
+    ]
+    ranked = score.rank_covered_files(spans, ["a.py"])
+    assert ranked == ["b.py", "a.py"]
+    assert score.precision_at_k(ranked, {"a.py"}, 5) == 0.2
+
+
+def test_validate_capture_index_rejects_missing_measurements(tmp_path):
+    suite_path, schedule_path, labels_path, cases, index_path, seal_path = (
+        _strict_score_fixture(tmp_path)
+    )
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    target = cases / "case-01.json"
+    payload = json.loads(target.read_text(encoding="utf-8"))
+    payload["records"][0].pop("messages")
+    payload["records"][0].pop("canonical_message_bytes")
+    target.write_text(json.dumps(payload), encoding="utf-8")
+    index["cases"][1]["sha256"] = score.sha256_file(target)
+    index_path.write_text(json.dumps(index), encoding="utf-8")
+    errors, _captures = score.validate_capture_index(
+        index,
+        suite_path=suite_path,
+        schedule_path=schedule_path,
+        evidence_root=tmp_path,
+        config_digest="sha256:" + "f" * 64,
+    )
+    assert "measurement_incomplete" in errors
+
+
+def _write_scheduled_captures(tmp_path, suite, schedule, suite_path, schedule_path):
     cases = tmp_path / "cases"
     cases.mkdir()
     for item, slot in zip(suite["cases"], schedule["cases"]):
@@ -598,6 +695,7 @@ def _write_scheduled_captures(tmp_path, suite, schedule):
                 "start_line": 1,
                 "end_line": 2,
                 "text_digest": "sha256:" + "1" * 64,
+                "source_digest": item["file_digests"][f"{repo}/a.py"],
                 "byte_len": 10,
             },
             {
@@ -605,6 +703,7 @@ def _write_scheduled_captures(tmp_path, suite, schedule):
                 "start_line": 1,
                 "end_line": 3,
                 "text_digest": "sha256:" + "2" * 64,
+                "source_digest": item["file_digests"][f"{repo}/b.py"],
                 "byte_len": 20,
             },
         ]
@@ -614,6 +713,15 @@ def _write_scheduled_captures(tmp_path, suite, schedule):
             key=lambda item: (item["repeat"], item["ordinal"]),
         )
         for slot_item in slots:
+            messages = [{"role": "user", "content": f"{case_id}:{slot_item['arm']}"}]
+            canonical_bytes = len(
+                json.dumps(
+                    {"messages": messages},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                ).encode("utf-8")
+            )
             records.append(
                 {
                     "case_id": case_id,
@@ -622,10 +730,18 @@ def _write_scheduled_captures(tmp_path, suite, schedule):
                     "ordinal": slot_item["ordinal"],
                     "status": "ok",
                     "spans": spans,
+                    "symbol_ids": [
+                        [f"{repo}/a.py", f"symbol_{suite['cases'].index(item)}", 1]
+                    ],
+                    "messages": messages,
                     "context_bytes": 30,
-                    "estimated_input_tokens": 30,
+                    "canonical_message_bytes": canonical_bytes,
+                    "estimated_input_tokens": canonical_bytes + 64,
                     "scope_paths": [f"{repo}/a.py", f"{repo}/b.py"],
-                    "namespace_role": f"capture:{slot_item['arm']}",
+                    "namespace_role": (
+                        f"capture:{slot_item['arm']}:r{slot_item['repeat']}:"
+                        f"o{slot_item['ordinal']}"
+                    ),
                     "observation_digest": "sha256:" + "3" * 64,
                 }
             )
@@ -635,6 +751,12 @@ def _write_scheduled_captures(tmp_path, suite, schedule):
                 {
                     "schema": "lw-blind-capture-v1",
                     "case_id": case_id,
+                    "runtime_mode": "installed-wheel",
+                    "release_capable": True,
+                    "suite_digest": score.sha256_file(suite_path),
+                    "schedule_digest": score.sha256_file(schedule_path),
+                    "config_digest": "sha256:" + "f" * 64,
+                    "wheel_sha256": "sha256:" + "e" * 64,
                     "records": records,
                 }
             ),
@@ -671,7 +793,9 @@ def _strict_score_fixture(tmp_path):
     }
     labels_path = tmp_path / "labels.json"
     labels_path.write_text(json.dumps(labels), encoding="utf-8")
-    cases = _write_scheduled_captures(tmp_path, suite, schedule)
+    cases = _write_scheduled_captures(
+        tmp_path, suite, schedule, suite_path, schedule_path
+    )
     index_path = tmp_path / "capture-index.json"
     seal_path = tmp_path / "capture-seal.json"
     capture.seal_capture_index(
@@ -682,8 +806,66 @@ def _strict_score_fixture(tmp_path):
         seal_output=seal_path,
         run_id="sha256:" + "a" * 64,
         artifact_id="sha256:" + "b" * 64,
+        commit="c" * 40,
+        tree="d" * 40,
+        wheel_sha256="sha256:" + "e" * 64,
+        config_digest="sha256:" + "f" * 64,
     )
     return suite_path, schedule_path, labels_path, cases, index_path, seal_path
+
+
+def test_release_score_creates_receipt_once(tmp_path):
+    suite_path, schedule_path, labels_path, cases, index_path, seal_path = (
+        _strict_score_fixture(tmp_path)
+    )
+    labels = json.loads(labels_path.read_text(encoding="utf-8"))
+    nonce = "synthetic-nonce"
+    commitment = score.commit_oracle(labels, nonce)
+    score_out = tmp_path / "score.json"
+    receipt = tmp_path / "blind-receipt.json"
+    args = [
+        "score",
+        "--capture",
+        str(index_path),
+        "--labels",
+        str(labels_path),
+        "--output",
+        str(receipt),
+        "--run-id",
+        "sha256:" + "a" * 64,
+        "--artifact-id",
+        "sha256:" + "b" * 64,
+        "--commit",
+        "c" * 40,
+        "--tree",
+        "d" * 40,
+        "--wheel-sha256",
+        "sha256:" + "e" * 64,
+        "--suite-digest",
+        score.sha256_file(suite_path),
+        "--schedule-digest",
+        score.sha256_file(schedule_path),
+        "--suite",
+        str(suite_path),
+        "--schedule",
+        str(schedule_path),
+        "--seal",
+        str(seal_path),
+        "--score-output",
+        str(score_out),
+        "--evidence-root",
+        str(tmp_path),
+        "--config-digest",
+        "sha256:" + "f" * 64,
+        "--oracle-nonce",
+        nonce,
+        "--expected-oracle-commitment",
+        commitment,
+    ]
+    assert score.main(args) == 0, receipt.read_text(encoding="utf-8")
+    assert receipt.is_file()
+    # Create-once output.
+    assert score.main(args) == 1
 
 
 def test_validate_capture_index_and_score_index(tmp_path):
@@ -723,6 +905,9 @@ def test_score_cli_requires_sealed_verified_index(tmp_path):
     suite_path, schedule_path, labels_path, cases, index_path, seal_path = _strict_score_fixture(tmp_path)
     receipt = tmp_path / "blind-receipt.json"
     score_out = tmp_path / "score.json"
+    labels = json.loads(labels_path.read_text(encoding="utf-8"))
+    nonce = "synthetic-nonce"
+    commitment = score.commit_oracle(labels, nonce)
     args = [
         "score",
         "--capture",
@@ -750,7 +935,17 @@ def test_score_cli_requires_sealed_verified_index(tmp_path):
         "--evidence-root",
         str(tmp_path),
         "--config-digest",
-        "sha256:" + "c" * 64,
+        "sha256:" + "f" * 64,
+        "--commit",
+        "c" * 40,
+        "--tree",
+        "d" * 40,
+        "--wheel-sha256",
+        "sha256:" + "e" * 64,
+        "--oracle-nonce",
+        nonce,
+        "--expected-oracle-commitment",
+        commitment,
     ]
     assert score.main(args) == 0, receipt.read_text(encoding="utf-8")
     payload = json.loads(receipt.read_text(encoding="utf-8"))
@@ -759,7 +954,7 @@ def test_score_cli_requires_sealed_verified_index(tmp_path):
         "capture_seal",
         "score_result",
     }
-    assert payload["envelope"]["config_digest"] == "sha256:" + "c" * 64
+    assert payload["envelope"]["config_digest"] == "sha256:" + "f" * 64
     assert payload["envelope"]["status"] == "pass"
     assert receipt.read_bytes().endswith(b"\n")
 
@@ -861,16 +1056,23 @@ def test_scope_budget_correspondence_and_source_checks(tmp_path):
     assert "message_projection_missing" in capture.verify_message_correspondence(
         [], [unit]
     )
+    observation_role = "capture:v1:r1:o1"
     assert capture.validate_isolation_observation(
-        json.loads((_namespace_observations(tmp_path)["capture:v1"]).read_text(encoding="utf-8")),
-        expected_role="capture:v1",
+        json.loads(
+            (_namespace_observations(tmp_path)[observation_role]).read_text(
+                encoding="utf-8"
+            )
+        ),
+        expected_role=observation_role,
     ) == []
     observation = json.loads(
-        (_namespace_observations(tmp_path)["capture:v1"]).read_text(encoding="utf-8")
+        (_namespace_observations(tmp_path)[observation_role]).read_text(
+            encoding="utf-8"
+        )
     )
     observation["parent_listener_reachable"] = True
     assert "namespace_parent_listener_reachable" in capture.validate_isolation_observation(
-        observation, expected_role="capture:v1"
+        observation, expected_role=observation_role
     )
 
 
@@ -899,7 +1101,7 @@ def test_symbol_header_coverage_requires_the_full_interval():
                         "byte_len": len(source),
                     }
                 ],
-                "symbol_ids": [["a.py", "helper", 1]],
+                "symbol_ids": [["a.py", "helper", 1, 3]],
                 "context_bytes": len(source),
                 "timing_ms": {"total": 3.0},
             },
@@ -915,7 +1117,7 @@ def test_symbol_header_coverage_requires_the_full_interval():
                         "byte_len": len(source),
                     }
                 ],
-                "symbol_ids": [["a.py", "helper", 1]],
+                "symbol_ids": [["a.py", "helper", 1, 3]],
                 "context_bytes": len(source),
                 "timing_ms": {"total": 4.0},
             },

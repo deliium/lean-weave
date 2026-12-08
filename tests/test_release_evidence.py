@@ -393,6 +393,8 @@ def _release_fixture(tmp_path, monkeypatch, *, live: str = "optional"):
         "config.yaml": b"frozen-config\n",
         "dataset.json": b'{"cases": []}\n',
         "schedule.json": b'{"schedule": []}\n',
+        "required-nodes.json": b'["tests/test_contract.py::test_contract"]\n',
+        "thresholds.json": b'{"gates": []}\n',
     }
     for name, content in files.items():
         (prereg_dir / name).write_bytes(content)
@@ -415,8 +417,13 @@ def _release_fixture(tmp_path, monkeypatch, *, live: str = "optional"):
             "config_digest": digests["config.yaml"],
             "dataset_digest": digests["dataset.json"],
             "schedule_digest": digests["schedule.json"],
-            "outputs": ["source_report", "installed_report"],
-            "required_nodes_digest": "sha256:" + "d" * 64,
+            "outputs": sorted(
+                re.OFFLINE_BASE_OUTPUTS | re.OFFLINE_NAMESPACE_OUTPUTS
+            ),
+            "required_nodes": "required-nodes.json",
+            "thresholds": "thresholds.json",
+            "required_nodes_digest": digests["required-nodes.json"],
+            "thresholds_digest": digests["thresholds.json"],
         },
         {
             "id": "blind",
@@ -452,6 +459,7 @@ def _release_fixture(tmp_path, monkeypatch, *, live: str = "optional"):
         "live": live,
         "custodian_pubkey": str(pub),
         "custodian_key_fingerprint": fingerprint,
+        "custodian_approval_id": "custodian-approval-1",
         "openssl": OPENSSL,
     }
     policy_path = tmp_path / "policy.json"
@@ -489,14 +497,151 @@ def _release_fixture(tmp_path, monkeypatch, *, live: str = "optional"):
     # Receipt outputs live under the evidence root.
     source = out / "source.xml"
     installed = out / "installed.json"
+    comparison = out / "comparison.json"
+    smoke = out / "smoke.json"
+    verify_before = out / "verify-before.json"
+    verify_after = out / "verify-after.json"
+    ledger = out / "ledger.json"
+    collection_ledger = out / "collection-ledger.json"
+    required_nodes = out / "required-nodes.json"
+    thresholds = out / "thresholds.json"
+    node = "tests/test_contract.py::test_contract"
     source.write_text("<tests/>", encoding="utf-8")
-    installed.write_text('{"comparable": true}', encoding="utf-8")
-    index = out / "capture-index.json"
-    index.write_text(json.dumps({"schema": "lw-blind-capture-index-v1", "cases": []}), encoding="utf-8")
-    seal = out / "capture-seal.json"
-    seal.write_text(json.dumps({"schema": "lw-blind-capture-seal-v1"}), encoding="utf-8")
-    score_result = out / "score-result.json"
-    score_result.write_text(json.dumps({"schema": "lw-blind-score-v1"}), encoding="utf-8")
+    installed.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "rows": [
+                    {
+                        "arm_id": f"a-{repeat}-{variant}",
+                        "case_id": "c1",
+                        "variant": variant,
+                        "repetition": repeat,
+                    }
+                    for repeat in (1, 2, 3)
+                    for variant in ("v1", "v2")
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    comparison.write_text(
+        json.dumps(
+            {
+                "axis": "strategy",
+                "comparable": True,
+                "pairs": 3,
+                "baseline_variant": "v1",
+                "candidate_variant": "v2",
+                "baseline_correct": 3,
+                "candidate_correct": 3,
+                "failed_gates": [],
+                "unevaluable_gates": [],
+                "gates": [
+                    {
+                        "metric": "retrieval_hit_rate",
+                        "provenance": "workflow-matrix",
+                        "status": "passed",
+                    }
+                ],
+                "metrics": {"incorrect_pairs": 0, "errors": 0, "not_started": 0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    smoke.write_text(json.dumps({"ok": True}), encoding="utf-8")
+    verify_before.write_text(json.dumps({"ok": True}), encoding="utf-8")
+    verify_after.write_text(json.dumps({"ok": True}), encoding="utf-8")
+    ledger.write_text(
+        json.dumps(
+            {
+                "schema": "lw-pytest-ledger-v1",
+                "exitstatus": 0,
+                "collection": [node],
+                "collection_errors": [],
+                "duplicate_reports": [],
+                "outcomes": {
+                    node: {"setup": "passed", "call": "passed", "teardown": "passed"}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    collection_ledger.write_text(
+        json.dumps(
+            {
+                "schema": "lw-pytest-ledger-v1",
+                "exitstatus": 0,
+                "collection": [node],
+                "collection_errors": [],
+                "duplicate_reports": [],
+                "outcomes": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    required_nodes.write_bytes(files["required-nodes.json"])
+    thresholds.write_bytes(files["thresholds.json"])
+    observations = out / "observations"
+    observations.mkdir()
+    namespace_args: list[str] = []
+    for role in sorted(re.OFFLINE_NAMESPACE_ROLES):
+        observation_path = observations / f"{role}.json"
+        observation_path.write_text(
+            json.dumps(_isolation_observation(role=role)), encoding="utf-8"
+        )
+        namespace_args.extend(
+            ["--namespace-observation", f"{role}={observation_path}"]
+        )
+    offline_args = [
+        "offline",
+        "--repo",
+        str(repo),
+        "--manifest",
+        str(manifest),
+        "--evidence-root",
+        str(out),
+        "--expected-run-id-file",
+        str(pin_path),
+        "--output",
+        str(out),
+        "--release-run",
+        str(Path(frozen["run_dir"]) / "release-run.json"),
+        "--preregistration",
+        str(prereg_path),
+        "--policy",
+        str(policy_path),
+        "--build-inputs",
+        str(inputs),
+        "--source-report",
+        str(source),
+        "--installed-report",
+        str(installed),
+        "--installed-comparison",
+        str(comparison),
+        "--installed-comparison-exit",
+        "0",
+        "--installed-smoke",
+        str(smoke),
+        "--installed-smoke-exit",
+        "0",
+        "--installed-verification-before",
+        str(verify_before),
+        "--installed-verification-after",
+        str(verify_after),
+        "--installed-thresholds",
+        str(thresholds),
+        "--required-nodes-file",
+        str(required_nodes),
+        "--ledger-path",
+        str(ledger),
+        "--collection-ledger",
+        str(collection_ledger),
+        *namespace_args,
+    ]
+    assert re.main(offline_args) == 0, (out / "offline-receipt.json").read_text(
+        encoding="utf-8"
+    )
 
     def envelope(stage: str, roles: dict[str, Path], status: str = "pass") -> dict:
         return re.make_envelope(
@@ -516,16 +661,56 @@ def _release_fixture(tmp_path, monkeypatch, *, live: str = "optional"):
             source_tree="clean",
         )
 
-    offline_receipt = out / "offline-receipt.json"
-    re.write_exclusive_json(
-        offline_receipt,
-        {
-            "schema": re.SCHEMA_OFFLINE_RECEIPT,
-            "envelope": envelope(
-                "offline", {"source_report": source, "installed_report": installed}
-            ),
-            "release_bound": True,
-        },
+    index = out / "capture-index.json"
+    index.write_text(
+        json.dumps(
+            {
+                "schema": "lw-blind-capture-index-v1",
+                "run_id": frozen["run_id"],
+                "artifact_id": binding["artifact_id"],
+                "commit": commit,
+                "tree": binding["tree"],
+                "wheel_sha256": binding["wheel_sha256"],
+                "suite_digest": digests["dataset.json"],
+                "schedule_digest": digests["schedule.json"],
+                "config_digest": digests["config.yaml"],
+                "cases": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    seal = out / "capture-seal.json"
+    seal.write_text(
+        json.dumps(
+            {
+                "schema": "lw-blind-capture-seal-v1",
+                "run_id": frozen["run_id"],
+                "artifact_id": binding["artifact_id"],
+                "commit": commit,
+                "tree": binding["tree"],
+                "wheel_sha256": binding["wheel_sha256"],
+                "index_sha256": re.sha256_file(index),
+                "suite_digest": digests["dataset.json"],
+                "schedule_digest": digests["schedule.json"],
+                "config_digest": digests["config.yaml"],
+                "synthetic": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    score_result = out / "score-result.json"
+    score_result.write_text(
+        json.dumps(
+            {
+                "schema": "lw-blind-score-v1",
+                "ok": True,
+                "suite_digest": digests["dataset.json"],
+                "schedule_digest": digests["schedule.json"],
+                "reason_codes": [],
+                "gates": {"paired_delivery": True},
+            }
+        ),
+        encoding="utf-8",
     )
     blind_receipt = out / "blind-receipt.json"
     blind_receipt.write_text(
@@ -585,6 +770,7 @@ def _release_fixture(tmp_path, monkeypatch, *, live: str = "optional"):
         "freeze_sig": freeze_sig,
         "blind_sig": blind_sig,
         "blind_receipt": blind_receipt,
+        "offline_args": offline_args,
     }
 
 
@@ -627,17 +813,76 @@ def test_decide_failed_blind_and_optional_live(tmp_path, monkeypatch):
     assert decision["verdict"] == "Not ready"
 
 
-def test_decide_ready_path(tmp_path, monkeypatch):
+def test_synthetic_evidence_cannot_become_ready(tmp_path, monkeypatch):
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     fixture = _release_fixture(tmp_path, monkeypatch)
+    for name in ("offline-receipt.json", "live-receipt.json"):
+        path = fixture["out"] / name
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["synthetic"] = True
+        path.write_text(json.dumps(payload), encoding="utf-8")
+    blind = fixture["blind_receipt"]
+    payload = json.loads(blind.read_text(encoding="utf-8"))
+    payload["synthetic"] = True
+    blind.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+    _sign(OPENSSL, tmp_path / "custodian.pem", blind, fixture["blind_sig"])
     decision, code = _decide(fixture, tmp_path)
-    assert code == 0, decision
-    assert decision["verdict"] == "Ready (for opt-in)"
-    assert decision["gates"]["binding"]["status"] == "pass"
-    assert decision["gates"]["offline"]["status"] == "pass"
-    assert decision["gates"]["blind"]["status"] == "pass"
-    assert decision["gates"]["live"]["status"] == "not_required"
+    assert code == 1
+    assert decision["verdict"] == "Not ready"
+    assert "synthetic_not_eligible" in decision["unresolved_issues"]
+    assert decision["gates"]["offline"]["status"] == "invalid"
+    assert decision["gates"]["blind"]["status"] == "invalid"
     assert decision["measured_token_savings_claimed"] is False
+
+
+def test_offline_release_rejects_missing_isolation_and_thresholds(tmp_path, monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    fixture = _release_fixture(tmp_path, monkeypatch)
+    filtered: list[str] = []
+    skip_next = False
+    for item in fixture["offline_args"]:
+        if skip_next:
+            skip_next = False
+            continue
+        if item in {"--namespace-observation", "--installed-thresholds"}:
+            skip_next = True
+            continue
+        filtered.append(item)
+    output_index = filtered.index("--output") + 1
+    filtered[output_index] = str(fixture["out"] / "offline-missing")
+    assert re.main(filtered) == 1
+    receipt = json.loads(
+        (fixture["out"] / "offline-missing" / "offline-receipt.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert re.NAMESPACE_REASON_UNAVAILABLE in receipt["envelope"]["reason_codes"]
+    assert re.REASON_PREREGISTRATION_INVALID in receipt["envelope"]["reason_codes"]
+
+
+def test_release_validators_accept_complete_bound_records(tmp_path, monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    fixture = _release_fixture(tmp_path, monkeypatch)
+    context = re.validate_run(
+        repo=fixture["repo"],
+        manifest_path=fixture["manifest"],
+        run_path=fixture["run"],
+        pin_path=fixture["pin"],
+        preregistration_path=fixture["prereg"],
+        policy_path=fixture["policy"],
+        build_inputs_path=fixture["inputs"],
+    )
+    assert context["errors"] == []
+    for stage in ("offline", "blind"):
+        validated = re.validate_receipt(
+            stage=stage,
+            receipt_path=fixture["out"] / f"{stage}-receipt.json",
+            evidence_root=fixture["out"],
+            context=context,
+        )
+        assert validated["ok"] is True, validated
+    assert fixture["pin"].is_file()
+    assert fixture["freeze_sig"].is_file()
 
 
 def test_decide_required_live_missing(tmp_path, monkeypatch):
@@ -1048,8 +1293,14 @@ def test_validate_matrix_and_comparison_reports(tmp_path):
     matrix = {
         "schema_version": 3,
         "rows": [
-            {"arm_id": "a1", "case_id": "c1", "variant": "v1", "repetition": 1},
-            {"arm_id": "a2", "case_id": "c1", "variant": "v2", "repetition": 1},
+            {
+                "arm_id": f"a{repeat}-{variant}",
+                "case_id": "c1",
+                "variant": variant,
+                "repetition": repeat,
+            }
+            for repeat in (1, 2, 3)
+            for variant in ("v1", "v2")
         ],
     }
     path = tmp_path / "matrix.json"
@@ -1065,8 +1316,17 @@ def test_validate_matrix_and_comparison_reports(tmp_path):
         "pairs": 3,
         "baseline_variant": "v1",
         "candidate_variant": "v2",
+        "baseline_correct": 3,
+        "candidate_correct": 3,
         "failed_gates": [],
         "unevaluable_gates": [],
+        "gates": [
+            {
+                "metric": "retrieval_hit_rate",
+                "provenance": "workflow-matrix",
+                "status": "passed",
+            }
+        ],
         "metrics": {"incorrect_pairs": 0, "errors": 0, "not_started": 0},
     }
     cpath = tmp_path / "comparison.json"
@@ -1683,6 +1943,78 @@ def test_bind_artifact_producer_and_verify(tmp_path, monkeypatch):
         )
         == 1
     )
+
+
+def test_verify_binding_rejects_forged_build_input_identity(tmp_path, monkeypatch):
+    repo, commit, inputs, out, proof = _bind_fixture(tmp_path, monkeypatch)
+    binding = re.bind_artifact(
+        repo=repo,
+        commit=commit,
+        evidence_root=out,
+        proof_path=proof,
+        build_inputs_path=inputs,
+    )
+    binding["build_inputs_identity"]["build_constraints_sha256"] = "sha256:" + "0" * 64
+    binding["build_inputs_identity"]["wheelhouse_sha256"] = {
+        "evil.whl": "sha256:" + "9" * 64
+    }
+    binding["build_inputs_identity"]["environment"] = {
+        "timezone": "Mars/Olympus",
+        "source_date_epoch": "now",
+    }
+    binding["artifact_id"] = re.canonical_digest(
+        re._binding_payload_without_id(binding)
+    )
+    manifest = out / "artifact-binding.json"
+    manifest.write_text(json.dumps(binding), encoding="utf-8")
+    result = re.verify_artifact_binding(
+        manifest_path=manifest,
+        repo=repo,
+        build_inputs_path=inputs,
+        require_release_provenance=True,
+    )
+    assert result["ok"] is False
+    assert re.REASON_BINDING_MISMATCH in result["errors"]
+
+
+def test_decide_rejects_swapped_signed_freeze(tmp_path, monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    fixture = _release_fixture(tmp_path, monkeypatch)
+    run_dir = Path(fixture["run"]).parent
+    freeze = json.loads((run_dir / "freeze.json").read_text(encoding="utf-8"))
+    freeze["config_digest"] = "sha256:" + "f" * 64
+    (run_dir / "freeze.json").write_text(
+        json.dumps(freeze, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+    _sign(
+        OPENSSL,
+        tmp_path / "custodian.pem",
+        run_dir / "freeze.json",
+        fixture["freeze_sig"],
+    )
+    decision, code = _decide(fixture, tmp_path)
+    assert code == 1
+    assert decision["verdict"] == "Not ready"
+    assert "freeze_payload_mismatch" in decision["unresolved_issues"]
+
+
+def test_freeze_rejects_partial_preregistration(tmp_path, monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    fixture = _release_fixture(tmp_path, monkeypatch)
+    prereg = json.loads(Path(fixture["prereg"]).read_text(encoding="utf-8"))
+    prereg["stages"][0]["outputs"] = ["source_report"]
+    Path(fixture["prereg"]).write_text(json.dumps(prereg), encoding="utf-8")
+    with pytest.raises(ValueError, match=re.REASON_PREREGISTRATION_INVALID):
+        re.freeze_run(
+            manifest_path=fixture["manifest"],
+            preregistration_path=fixture["prereg"],
+            output=tmp_path / "partial-runs",
+            repo=fixture["repo"],
+            policy_path=fixture["policy"],
+            build_inputs_path=fixture["inputs"],
+            pin_output=tmp_path / "partial-pin.json",
+        )
 
 
 def test_bind_artifact_rejects_swapped_wheel_and_wrong_commit(tmp_path, monkeypatch):

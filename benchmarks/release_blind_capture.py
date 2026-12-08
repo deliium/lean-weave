@@ -33,7 +33,6 @@ try:
         AppConfig,
         ContextConfig,
         DependencyCoverageConfig,
-        PackingConfig,
     )
     from lean_weave.context.packing_models import PackRequest
     from lean_weave.context.provider import DeterministicContextProvider
@@ -84,6 +83,32 @@ def canonical_digest(payload: Mapping[str, Any] | list[Any] | str) -> str:
             payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
         ).encode("utf-8")
     return sha256_bytes(encoded)
+
+
+def canonical_messages_bytes(messages: Sequence[Mapping[str, Any]]) -> int:
+    payload = {"messages": list(messages)}
+    return len(
+        json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("utf-8")
+    )
+
+
+def conservative_input_tokens(messages: Sequence[Mapping[str, Any]]) -> int:
+    payload = {"messages": list(messages)}
+    return len(
+        json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("utf-8")
+    ) + 64
 
 
 def expected_slots(start_arm: str, repeats: int = BLIND_REPEATS) -> list[dict[str, Any]]:
@@ -191,6 +216,7 @@ def _repeat_signature(record: Mapping[str, Any]) -> str:
     payload = {
         "status": record.get("status"),
         "spans": record.get("spans") or [],
+        "messages_digest": canonical_digest(record.get("messages") or []),
         "context_bytes": record.get("context_bytes"),
         "canonical_message_bytes": record.get("canonical_message_bytes"),
         "estimated_input_tokens": record.get("estimated_input_tokens"),
@@ -279,15 +305,20 @@ def verify_message_correspondence(
     if not rendered:
         return ["message_projection_missing"]
     errors: list[str] = []
+    cursor = 0
     for unit in delivered_units:
         text = str(unit.get("text") or "")
         if not text:
             errors.append("message_projection_missing")
             continue
-        if text not in rendered:
+        position = rendered.find(text, cursor)
+        if position < 0:
             escaped = json.dumps(text, ensure_ascii=True)[1:-1]
-            if escaped not in rendered:
-                errors.append("message_projection_mismatch")
+            position = rendered.find(escaped, cursor)
+        if position < 0:
+            errors.append("message_projection_mismatch")
+            continue
+        cursor = position + 1
     return errors
 
 
@@ -357,7 +388,9 @@ def assert_no_oracle(payload: Mapping[str, Any]) -> None:
         raise ValueError(f"oracle_leak:{sorted(hits)}")
 
 
-def extract_delivered_spans(units: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def extract_delivered_spans(
+    units: Sequence[Mapping[str, Any]], source_root: Path | None = None
+) -> list[dict[str, Any]]:
     """Normalize delivered source units into path/start/end/digest records."""
 
     spans: list[dict[str, Any]] = []
@@ -366,12 +399,18 @@ def extract_delivered_spans(units: Sequence[Mapping[str, Any]]) -> list[dict[str
         start = int(unit["start_line"])
         end = int(unit["end_line"])
         text = str(unit.get("text") or "")
+        source_digest = None
+        if source_root is not None:
+            source_path = source_root / path
+            if source_path.is_file() and not source_path.is_symlink():
+                source_digest = sha256_file(source_path)
         spans.append(
             {
                 "path": path,
                 "start_line": start,
                 "end_line": end,
                 "text_digest": sha256_bytes(text.encode("utf-8")),
+                "source_digest": source_digest,
                 "byte_len": len(text.encode("utf-8")),
             }
         )
@@ -389,6 +428,35 @@ def symbol_ids_from_source(path: str, source: str) -> list[tuple[str, str, int]]
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             found.append((path, node.name, int(node.lineno)))
+    return found
+
+
+def _symbols_for_unit(
+    source_root: Path, path: str, start_line: int, end_line: int
+) -> list[list[Any]]:
+    source_path = source_root / path
+    if not source_path.is_file() or source_path.is_symlink():
+        return []
+    try:
+        source = source_path.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+    except (OSError, SyntaxError, UnicodeError):
+        return []
+    found: list[list[Any]] = []
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        node_start = int(node.lineno)
+        node_end = int(getattr(node, "end_lineno", node_start))
+        if node_end < start_line or node_start > end_line:
+            continue
+        body = getattr(node, "body", [])
+        header_end = node_start
+        if body:
+            header_end = max(node_start, int(getattr(body[0], "lineno", node_start)) - 1)
+        encoded = [path, node.name, node_start, header_end]
+        if encoded not in found:
+            found.append(encoded)
     return found
 
 
@@ -435,29 +503,25 @@ def capture_arm(
             "edit_target": edit_target,
         }
     )
-    spans = extract_delivered_spans(delivered_units)
+    spans = extract_delivered_spans(delivered_units, source_root=fixture_root)
     file_ids: list[str] = []
     symbol_ids: list[list[Any]] = []
     for unit in delivered_units:
         path = str(unit["path"])
         if path not in file_ids:
             file_ids.append(path)
-        text = str(unit.get("text") or "")
-        for item in symbol_ids_from_source(path, text):
-            encoded = [item[0], item[1], item[2]]
+        for encoded in _symbols_for_unit(
+            fixture_root,
+            path,
+            int(unit.get("start_line", 0)),
+            int(unit.get("end_line", 0)),
+        ):
             if encoded not in symbol_ids:
                 symbol_ids.append(encoded)
     context_bytes = sum(int(item["byte_len"]) for item in spans)
     canonical_message_bytes = None
     if messages is not None:
-        canonical_message_bytes = len(
-            json.dumps(
-                {"messages": list(messages)},
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=True,
-            ).encode("utf-8")
-        )
+        canonical_message_bytes = canonical_messages_bytes(messages)
     return {
         "case_id": case_id,
         "arm": arm,
@@ -472,6 +536,7 @@ def capture_arm(
         "spans": spans,
         "file_ids": file_ids,
         "symbol_ids": symbol_ids,
+        "messages": list(messages) if messages is not None else None,
         "context_bytes": context_bytes,
         "canonical_message_bytes": canonical_message_bytes,
         "estimated_input_tokens": estimated_input_tokens,
@@ -483,6 +548,30 @@ def capture_arm(
     }
 
 
+def _context_config_from_mapping(config: Mapping[str, Any] | None) -> Any:
+    if not HAS_PRODUCT:
+        raise RuntimeError("product_unavailable")
+    mapping = dict(config or {})
+    if mapping.get("schema") == "lw-context-config-v1" and isinstance(
+        mapping.get("context"), Mapping
+    ):
+        mapping = dict(mapping["context"])
+    context_config = ContextConfig.model_validate(mapping)
+    coverage = context_config.dependency_coverage
+    if not coverage.enabled:
+        context_config = context_config.model_copy(
+            update={
+                "dependency_coverage": DependencyCoverageConfig(
+                    enabled=True,
+                    max_depth=coverage.max_depth,
+                    max_definitions=coverage.max_definitions,
+                    max_tokens=coverage.max_tokens,
+                )
+            }
+        )
+    return context_config
+
+
 def deliver_units_from_installed(
     *,
     arm: str,
@@ -490,15 +579,14 @@ def deliver_units_from_installed(
     request: str,
     edit_target: str,
     config: Mapping[str, Any] | None = None,
-) -> tuple[list[dict[str, Any]], str, float, float]:
+) -> tuple[list[dict[str, Any]], str, float, float, list[dict[str, Any]]]:
     """Run production V1 implement / V2 L1 packer calls in-process."""
 
     if not HAS_PRODUCT:
         raise RuntimeError("product_unavailable")
     setup_started = time.monotonic()
-    cfg = dict(config or {})
+    context_config = _context_config_from_mapping(config)
     if arm == "v1":
-        context_config = ContextConfig()
         provider = DeterministicContextProvider(fixture_root, context_config=context_config)
         state = FeatureState(
             feature_id="blind-capture",
@@ -531,19 +619,10 @@ def deliver_units_from_installed(
             }
             for item in bundle["pack"].excerpts
         ]
-        return units, "ok", setup_ms, materialize_ms
+        messages = [dict(item) for item in bundle.get("messages") or []]
+        return units, "ok", setup_ms, materialize_ms, messages
 
     if arm == "v2":
-        coverage = DependencyCoverageConfig(
-            enabled=True,
-            max_depth=int(cfg.get("max_depth", 2)),
-            max_definitions=int(cfg.get("max_definitions", 8)),
-            max_tokens=int(cfg.get("max_tokens", 1024)),
-        )
-        context_config = ContextConfig(
-            dependency_coverage=coverage,
-            packing=PackingConfig(),
-        )
         app = AppContext(AppConfig(context=context_config), None)
         cache_base = Path(tempfile.mkdtemp(prefix="lw-blind-cache-"))
         index = create_code_index(app, workspace_root=fixture_root, cache_base=cache_base)
@@ -567,7 +646,7 @@ def deliver_units_from_installed(
         materialize_ms = (time.monotonic() - materialize_started) * 1000.0
         pack = result.pack
         if pack is None:
-            return [], "refused", setup_ms, materialize_ms
+            return [], "refused", setup_ms, materialize_ms, []
         units = [
             {
                 "path": item.path,
@@ -578,8 +657,9 @@ def deliver_units_from_installed(
             for item in pack.fragments
             if str(getattr(item, "kind", "")) != "map"
         ]
+        messages = [dict(item) for item in pack.messages]
         status = "ok" if units else "refused"
-        return units, status, setup_ms, materialize_ms
+        return units, status, setup_ms, materialize_ms, messages
 
     raise ValueError(f"unknown_arm:{arm}")
 
@@ -637,19 +717,23 @@ def run_worker(arm_spec_path: Path, output: Path) -> dict[str, Any]:
 
     spec = _load_json(arm_spec_path)
     assert_no_oracle(spec)
-    units, status, setup_ms, materialize_ms = deliver_units_from_installed(
+    units, status, setup_ms, materialize_ms, messages = deliver_units_from_installed(
         arm=str(spec["arm"]),
         fixture_root=Path(str(spec["fixture_root"])),
         request=str(spec["request"]),
         edit_target=str(spec["edit_target"]),
         config=spec.get("config") if isinstance(spec.get("config"), dict) else {},
     )
+    canonical_bytes = canonical_messages_bytes(messages) if messages else None
+    estimated_tokens = conservative_input_tokens(messages) if messages else None
     payload = {
         "status": status,
         "delivered_units": units,
+        "messages": messages,
+        "canonical_message_bytes": canonical_bytes,
+        "estimated_input_tokens": estimated_tokens,
         "setup_ms": setup_ms,
         "materialize_ms": materialize_ms,
-        "estimated_input_tokens": None,
     }
     output.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return payload
@@ -687,6 +771,8 @@ def run_synthetic_capture(spec_path: Path, output: Path) -> dict[str, Any]:
         "duration_ms": int((time.monotonic() - started) * 1000),
         "input_digest": sha256_file(spec_path),
         "runtime_mode": "synthetic",
+        "synthetic": True,
+        "release_capable": False,
     }
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists():
@@ -706,6 +792,8 @@ def run_scheduled_capture(
     python: str | None = None,
     allow_stub: bool = False,
     namespace_observations: Mapping[str, Path] | None = None,
+    wheel_path: Path | None = None,
+    wheel_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Capture one scheduled case as three paired repeats under one schedule."""
 
@@ -737,6 +825,15 @@ def run_scheduled_capture(
             raise ValueError("worker_stub_not_release_capable")
     if spec.get("worker_stub") and not allow_stub:
         raise ValueError("worker_stub_not_release_capable")
+    if not allow_stub:
+        if wheel_path is None or not wheel_sha256:
+            raise ValueError("installed_wheel_unverified")
+        if (
+            not wheel_path.is_file()
+            or wheel_path.is_symlink()
+            or sha256_file(wheel_path) != wheel_sha256
+        ):
+            raise ValueError("installed_wheel_unverified")
     fixture_root = Path(str(spec["fixture_root"])).resolve()
     relative_files = [str(item) for item in (spec.get("fixture_files") or [])]
     allowed_files = [
@@ -750,7 +847,9 @@ def run_scheduled_capture(
     config_digest = sha256_bytes(config_bytes)
     records: list[dict[str, Any]] = []
     for slot in expected_slots(str(entry["start_arm"])):
-        role = f"capture:{slot['arm']}"
+        role = (
+            f"capture:{slot['arm']}:r{slot['repeat']}:o{slot['ordinal']}"
+        )
         observation_path = observations.get(role)
         if observation_path is None:
             raise ValueError("namespace_observation_missing")
@@ -765,6 +864,7 @@ def run_scheduled_capture(
             materialized = _materialize_fixture(
                 fixture_root, scratch / "fixture", relative_files
             )
+            fixture_before = fixture_inventory_digest(materialized, relative_files)
             arm_config = (spec.get("arm_config") or {}).get(slot["arm"]) or {}
             worker = _invoke_worker(
                 python=interpreter,
@@ -785,16 +885,22 @@ def run_scheduled_capture(
                 dict(item) for item in (worker.get("delivered_units") or [])
             ]
             messages = worker.get("messages")
-            message_list = messages if isinstance(messages, list) else None
+            if not isinstance(messages, list) or not messages:
+                raise ValueError("measurement_incomplete")
+            message_list = [dict(item) for item in messages]
+            expected_canonical = canonical_messages_bytes(message_list)
+            if worker.get("canonical_message_bytes") != expected_canonical:
+                raise ValueError("measurement_incomplete")
+            estimated_tokens = worker.get("estimated_input_tokens")
+            if not isinstance(estimated_tokens, int):
+                raise ValueError("measurement_incomplete")
+            if estimated_tokens != conservative_input_tokens(message_list):
+                raise ValueError("measurement_incomplete")
             span_errors = verify_source_spans(materialized, units)
-            if message_list is not None:
-                span_errors.extend(
-                    verify_message_correspondence(message_list, units)
-                )
+            span_errors.extend(verify_message_correspondence(message_list, units))
             context_bytes = sum(
                 len(str(item.get("text") or "").encode("utf-8")) for item in units
             )
-            estimated_tokens = worker.get("estimated_input_tokens")
             span_errors.extend(
                 enforce_scope_and_budgets(
                     delivered_units=units,
@@ -807,13 +913,22 @@ def run_scheduled_capture(
             )
             if span_errors:
                 raise ValueError(span_errors[0])
+            fixture_after = fixture_inventory_digest(materialized, relative_files)
+            if fixture_before != fixture_after:
+                raise ValueError("fixture_changed")
+            if not allow_stub and (
+                wheel_path is None
+                or not wheel_path.is_file()
+                or sha256_file(wheel_path) != wheel_sha256
+            ):
+                raise ValueError("installed_wheel_unverified")
             record = capture_arm(
                 case_id=case_id,
                 arm=slot["arm"],
                 request=str(spec["request"]),
                 edit_target=str(spec["edit_target"]),
                 fixture_root=materialized,
-                fixture_digest=fixture_inventory_digest(materialized, relative_files),
+                fixture_digest=fixture_after,
                 delivered_units=units,
                 status=str(worker.get("status") or "ok"),
                 estimated_input_tokens=estimated_tokens,
@@ -839,8 +954,10 @@ def run_scheduled_capture(
         "suite_digest": sha256_file(suite_path),
         "schedule_digest": sha256_file(schedule_path),
         "config_digest": config_digest,
+        "wheel_sha256": wheel_sha256,
         "input_digest": sha256_file(spec_path),
         "runtime_mode": "installed-wheel",
+        "synthetic": bool(allow_stub),
         "release_capable": not allow_stub,
     }
     errors = validate_capture_slots(records, str(entry["start_arm"]))
@@ -866,6 +983,11 @@ def seal_capture_index(
     run_id: str,
     artifact_id: str,
     custodian_disposition: str = "sealed",
+    config_digest: str | None = None,
+    commit: str | None = None,
+    tree: str | None = None,
+    wheel_sha256: str | None = None,
+    allow_synthetic: bool = False,
 ) -> dict[str, Any]:
     """Rehash scheduled captures in frozen order and seal the index."""
 
@@ -874,6 +996,8 @@ def seal_capture_index(
     errors = validate_schedule(schedule, suite)
     if errors:
         raise ValueError(errors[0])
+    suite_digest = sha256_file(suite_path)
+    schedule_digest = sha256_file(schedule_path)
     entries: list[dict[str, Any]] = []
     for item in schedule["cases"]:
         case_id = str(item["case_id"])
@@ -883,8 +1007,28 @@ def seal_capture_index(
         capture = _load_json(path)
         if str(capture.get("case_id")) != case_id:
             raise ValueError("capture_nondeterministic")
-        slot_errors = validate_capture_slots(capture.get("records") or [], str(item["start_arm"]))
-        slot_errors.extend(compare_repeat_parity(capture.get("records") or []))
+        if capture.get("runtime_mode") != "installed-wheel":
+            raise ValueError("installed_wheel_unverified")
+        if capture.get("release_capable") is not True and not allow_synthetic:
+            raise ValueError("installed_wheel_unverified")
+        if capture.get("suite_digest") != suite_digest:
+            raise ValueError("holdout_invalid")
+        if capture.get("schedule_digest") != schedule_digest:
+            raise ValueError("holdout_invalid")
+        if config_digest is not None and capture.get("config_digest") != config_digest:
+            raise ValueError("scope_or_budget_violation")
+        if wheel_sha256 is not None and capture.get("wheel_sha256") != wheel_sha256:
+            raise ValueError("installed_wheel_unverified")
+        records = capture.get("records") or []
+        for record in records:
+            if not isinstance(record, dict):
+                raise ValueError("capture_nondeterministic")
+            if not isinstance(record.get("canonical_message_bytes"), int):
+                raise ValueError("measurement_incomplete")
+            if not isinstance(record.get("estimated_input_tokens"), int):
+                raise ValueError("measurement_incomplete")
+        slot_errors = validate_capture_slots(records, str(item["start_arm"]))
+        slot_errors.extend(compare_repeat_parity(records))
         if slot_errors:
             raise ValueError(slot_errors[0])
         entries.append(
@@ -898,8 +1042,13 @@ def seal_capture_index(
         "schema": CAPTURE_INDEX_SCHEMA,
         "run_id": run_id,
         "artifact_id": artifact_id,
-        "suite_digest": sha256_file(suite_path),
-        "schedule_digest": sha256_file(schedule_path),
+        "commit": commit,
+        "tree": tree,
+        "wheel_sha256": wheel_sha256,
+        "suite_digest": suite_digest,
+        "schedule_digest": schedule_digest,
+        "config_digest": config_digest,
+        "custodian_disposition": custodian_disposition,
         "cases": entries,
     }
     if output.exists():
@@ -910,11 +1059,16 @@ def seal_capture_index(
         "schema": CAPTURE_SEAL_SCHEMA,
         "run_id": run_id,
         "artifact_id": artifact_id,
+        "commit": commit,
+        "tree": tree,
+        "wheel_sha256": wheel_sha256,
         "index_relative": output.name,
         "index_sha256": sha256_file(output),
         "custodian_disposition": custodian_disposition,
         "suite_digest": index["suite_digest"],
         "schedule_digest": index["schedule_digest"],
+        "config_digest": config_digest,
+        "synthetic": bool(allow_synthetic),
     }
     if seal_output.exists():
         raise FileExistsError("duplicate_capture_seal")
@@ -985,6 +1139,9 @@ def run_installed_capture(
         "fixture_digest_before": before,
         "fixture_digest_after": after,
         "runtime_mode": "installed-wheel",
+        "synthetic": False,
+        "release_capable": False,
+        "legacy": True,
     }
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists():
@@ -1012,6 +1169,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--capture-seal", default=None)
     parser.add_argument("--run-id", default=None)
     parser.add_argument("--artifact-id", default=None)
+    parser.add_argument("--commit", default=None)
+    parser.add_argument("--tree", default=None)
+    parser.add_argument("--wheel-sha256", default=None)
+    parser.add_argument("--wheel", default=None)
+    parser.add_argument("--config-digest", default=None)
     parser.add_argument("--namespace-observation", action="append", default=[])
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
@@ -1043,6 +1205,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seal_output=Path(args.capture_seal).resolve(),
                 run_id=str(args.run_id),
                 artifact_id=str(args.artifact_id),
+                commit=args.commit,
+                tree=args.tree,
+                wheel_sha256=args.wheel_sha256,
+                config_digest=args.config_digest,
             )
             print(json.dumps({"ok": True, "mode": "seal-index"}, sort_keys=True))
             return 0
@@ -1068,6 +1234,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     Path(args.cases_root).resolve(),
                     python=str(args.python),
                     namespace_observations=observations,
+                    wheel_path=Path(args.wheel).resolve() if args.wheel else None,
+                    wheel_sha256=args.wheel_sha256,
                 )
             else:
                 run_installed_capture(

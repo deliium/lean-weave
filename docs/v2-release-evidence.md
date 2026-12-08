@@ -99,10 +99,13 @@ The policy must define `owner`, `approval_id`, `revision`, `live`
 `policy_approval_id`, a fresh `run_nonce`, custodian identity/approval,
 independence and exposure dispositions, and exactly three ordered stages
 (`offline`, `blind`, `live`). Each stage names its tool, runner mode, config/
-dataset/schedule files and their raw digests, its required output roles, and —
-where applicable — the required-node digest, capture commitment and oracle
-commitment. Config/dataset/schedule paths resolve relative to the preregistration
-directory and must remain read-only.
+dataset/schedule files and their raw digests, its exact required output roles, and —
+where applicable — the required-node and threshold digest paths, capture
+commitment and oracle commitment. Config/dataset/schedule plus the offline
+`required_nodes` and `thresholds` paths resolve relative to the preregistration
+directory and must remain read-only. The offline role set is the ten base roles
+below plus one `network_namespace:<role>` entry for each of `collect`,
+`source-pytest`, `installed-smoke`, `installed-matrix` and `installed-compare`.
 
 `freeze-run` validates all inputs before publication, writes the run record and
 an unsigned canonical `freeze.json`, then publishes the pin at the explicit
@@ -126,14 +129,21 @@ release_blind_score.py validate-suite --suite suite.json --labels labels.json
 release_blind_capture.py --mode installed --python <verified-env>/bin/python \
   --spec case-spec.json --suite suite.json --config config.json \
   --schedule schedule.json --cases-root <evidence-root>/cases \
+  --wheel <candidate.whl> --wheel-sha256 <sha256:...> \
   --output <unused-path> \
-  --namespace-observation capture:v1=<obs-v1.json> \
-  --namespace-observation capture:v2=<obs-v2.json>
+  --namespace-observation capture:v1:r1:o1=<obs-v1-r1-o1.json> \
+  --namespace-observation capture:v1:r1:o2=<obs-v1-r1-o2.json> \
+  --namespace-observation capture:v2:r1:o1=<obs-v2-r1-o1.json> \
+  --namespace-observation capture:v2:r1:o2=<obs-v2-r1-o2.json> \
+  --namespace-observation capture:v2:r2:o1=<obs-v2-r2-o1.json> \
+  --namespace-observation capture:v2:r2:o2=<obs-v2-r2-o2.json>
 
 # 3. Seal the ordered capture index before opening labels.
 release_blind_capture.py --seal-index \
   --cases-root <evidence-root>/cases --suite suite.json --schedule schedule.json \
   --run-id <RUN_ID> --artifact-id <ARTIFACT_ID> \
+  --commit <FULL_OID> --tree <TREE_OID> \
+  --wheel-sha256 <sha256:...> --config-digest <sha256:...> \
   --output <evidence-root>/capture-index.json \
   --capture-seal <evidence-root>/capture-seal.json
 
@@ -147,7 +157,7 @@ release_blind_score.py score \
   --oracle-nonce <private-nonce> \
   --expected-oracle-commitment <sha256:...> \
   --run-id <RUN_ID> --artifact-id <ARTIFACT_ID> \
-  --commit <FULL_OID> --wheel-sha256 <sha256:...> \
+  --commit <FULL_OID> --tree <TREE_OID> --wheel-sha256 <sha256:...> \
   --suite-digest <sha256:...> --schedule-digest <sha256:...> \
   --output <evidence-root>/blind-receipt.json
 ```
@@ -159,6 +169,10 @@ suite, materializes a fresh read-only fixture per slot, validates source spans
 and rendered-message correspondence, enforces allowed scope, byte/token caps and
 per-launch isolation observations, and records canonical message bytes, context
 bytes and timings. Same-arm repeats must agree; timings are attempt-specific.
+Every attempt must contain the rendered messages and a recomputed conservative
+token count. Synthetic captures are marked and cannot be sealed; the legacy
+single-pair capture/scoring entry points are diagnostic only and cannot publish
+release evidence.
 
 Scoring validates the suite and labels, rehashes the sealed index and every
 capture, requires all six slots and deterministic repeats, verifies the oracle
@@ -216,16 +230,21 @@ Then run the installed smoke, the paired workflow matrix, and
   --installed-smoke-exit 0 \
   --installed-verification-before <verify-before.json> \
   --installed-verification-after <verify-after.json> \
+  --installed-thresholds benchmarks/validation/v2-08-workflow-thresholds.json \
+  --namespace-observation collect=<obs-collect.json> \
   --namespace-observation source-pytest=<obs-source.json> \
+  --namespace-observation installed-smoke=<obs-smoke.json> \
   --namespace-observation installed-matrix=<obs-matrix.json> \
   --namespace-observation installed-compare=<obs-compare.json> \
   --output <evidence-root>
 ```
 
-Release mode requires the exact preregistered output role set. Missing roles,
-mismatched digests, non-comparable matrices, failed/unevaluable gates, nonzero
-recorded exits, missing verification reports or invalid isolation observations
-fail the receipt. Source and installed evidence stay separately labelled.
+Release mode requires the exact preregistered output role set, the pinned
+threshold file, the required-node manifest, and a distinct isolation observation
+for each workload role. Missing roles, mismatched required-node/threshold
+digests, non-comparable matrices, failed/unevaluable gates, nonzero recorded
+exits, missing verification reports or invalid isolation observations fail the
+receipt. Source and installed evidence stay separately labelled.
 
 ## Live disposition
 

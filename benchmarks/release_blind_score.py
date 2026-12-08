@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -60,6 +61,14 @@ def _load_json(path: Path) -> dict[str, Any]:
     return data
 
 
+def _is_sha256(value: Any) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"sha256:[0-9a-f]{64}", value))
+
+
+def _is_full_oid(value: Any) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{40}", value))
+
+
 def _interval_ok(item: Mapping[str, Any]) -> bool:
     start = item.get("start_line")
     end = item.get("end_line", start)
@@ -70,6 +79,40 @@ def _interval_ok(item: Mapping[str, Any]) -> bool:
         and end >= start
         and isinstance(item.get("path"), str)
         and bool(item.get("path"))
+    )
+
+
+def _interval_in_bounds(item: Mapping[str, Any], line_counts: Mapping[str, Any]) -> bool:
+    start = item.get("start_line", item.get("definition_start_line"))
+    end = item.get("end_line", start)
+    if not (
+        isinstance(start, int)
+        and isinstance(end, int)
+        and start >= 1
+        and end >= start
+        and isinstance(item.get("path"), str)
+        and bool(item.get("path"))
+    ):
+        return False
+    count = line_counts.get(str(item["path"]))
+    return isinstance(count, int) and 1 <= start <= end <= count
+
+
+def _symbol_ok(symbol: Any) -> bool:
+    if not isinstance(symbol, Mapping):
+        return False
+    name = symbol.get("qualified_name") or symbol.get("name")
+    start = symbol.get("definition_start_line", symbol.get("start_line"))
+    end = symbol.get("end_line", start)
+    return (
+        isinstance(symbol.get("path"), str)
+        and bool(symbol.get("path"))
+        and isinstance(name, str)
+        and bool(name)
+        and isinstance(start, int)
+        and isinstance(end, int)
+        and start >= 1
+        and end >= start
     )
 
 
@@ -85,11 +128,29 @@ def validate_suite(
     """Validate freeze-time suite schema without looking at candidate output."""
 
     errors: list[str] = []
+    if suite.get("schema") != "lw-blind-suite-v1":
+        errors.append("holdout_invalid")
+    attestations = suite.get("attestations")
+    if not isinstance(attestations, Mapping):
+        errors.append("attestations_missing")
+    else:
+        for key in ("origin", "license", "independence", "review"):
+            if not isinstance(attestations.get(key), str) or not attestations.get(key):
+                errors.append("attestations_missing")
+                break
     cases = suite.get("cases")
     if not isinstance(cases, list) or len(cases) < 12:
         errors.append("insufficient_cases")
-    repos = {str(item.get("repository")) for item in (cases or []) if isinstance(item, dict)}
-    if len(repos) < 3:
+    snapshots = {
+        (
+            str(item.get("repository")),
+            str((item.get("snapshot") or {}).get("commit")),
+            str((item.get("snapshot") or {}).get("tree")),
+        )
+        for item in (cases or [])
+        if isinstance(item, dict)
+    }
+    if len(snapshots) < 3:
         errors.append("insufficient_repositories")
     heavy = [
         item
@@ -98,11 +159,7 @@ def validate_suite(
     ]
     if len(heavy) < 8:
         errors.append("insufficient_dependency_heavy")
-    for item in heavy:
-        deps = item.get("required_dependencies") or []
-        if len(deps) < 2:
-            errors.append("dependency_heavy_underlabeled")
-            break
+    strata: set[str] = set()
     ids: list[str] = []
     for item in cases or []:
         if not isinstance(item, dict):
@@ -113,39 +170,75 @@ def validate_suite(
             errors.append("case_id_invalid")
         else:
             ids.append(case_id)
+        repository = item.get("repository")
+        if not isinstance(repository, str) or not repository:
+            errors.append("repository_invalid")
+        snapshot = item.get("snapshot")
+        if not isinstance(snapshot, Mapping):
+            errors.append("snapshot_invalid")
+            snapshot = {}
+        if not _is_full_oid(snapshot.get("commit")) or not _is_full_oid(snapshot.get("tree")):
+            errors.append("snapshot_invalid")
+        if not _is_sha256(snapshot.get("inventory_digest")):
+            errors.append("snapshot_invalid")
+        if not isinstance(snapshot.get("origin"), str) or not snapshot.get("origin"):
+            errors.append("snapshot_invalid")
+        stratum = item.get("stratum")
+        if not isinstance(stratum, str) or not stratum:
+            errors.append("stratum_invalid")
+        else:
+            strata.add(stratum)
         files = item.get("relevant_files") or []
         symbols = item.get("relevant_symbols") or []
         deps = item.get("required_dependencies") or []
-        if not files and not symbols and not deps:
-            errors.append("empty_denominator")
-        if not _unique_keys(files, str):
+        line_counts = item.get("file_line_counts")
+        digests = item.get("file_digests")
+        if not isinstance(line_counts, Mapping) or not isinstance(digests, Mapping):
+            errors.append("source_identity_missing")
+            line_counts = line_counts if isinstance(line_counts, Mapping) else {}
+            digests = digests if isinstance(digests, Mapping) else {}
+        if not files:
+            errors.append("empty_file_denominator")
+        if not _unique_keys(files, str) or any(not isinstance(f, str) or not f for f in files):
             errors.append("duplicate_file_id")
         if not _unique_keys(
             symbols,
-            lambda symbol: _symbol_key(symbol) if isinstance(symbol, Mapping) or isinstance(symbol, Sequence) and not isinstance(symbol, str) else str(symbol),
+            lambda symbol: _symbol_key(symbol),
         ):
             errors.append("duplicate_symbol_id")
         for symbol in symbols:
-            if isinstance(symbol, Mapping):
-                if not _interval_ok(symbol) or not (
-                    symbol.get("qualified_name") or symbol.get("name")
-                ):
-                    errors.append("symbol_interval_invalid")
-                    break
-            elif not (isinstance(symbol, Sequence) and len(symbol) >= 3):
+            if not _symbol_ok(symbol) or not _interval_in_bounds(symbol, line_counts):
                 errors.append("symbol_interval_invalid")
                 break
         if not _unique_keys(deps, lambda dep: json.dumps(dep, sort_keys=True)):
             errors.append("duplicate_dependency")
+        if item.get("dependency_heavy") and len(deps) < 2:
+            errors.append("dependency_heavy_underlabeled")
         for dep in deps:
-            if not isinstance(dep, Mapping) or not _interval_ok(dep):
+            if not isinstance(dep, Mapping) or not _interval_in_bounds(dep, line_counts):
                 errors.append("invalid_required_interval")
                 break
         anchor = item.get("edit_anchor")
-        if not isinstance(anchor, Mapping) or not _interval_ok(anchor):
+        if not isinstance(anchor, Mapping) or not _interval_in_bounds(anchor, line_counts):
             errors.append("edit_anchor_invalid")
+        referenced = list(files)
+        referenced.extend(str(dep.get("path")) for dep in deps if isinstance(dep, Mapping))
+        referenced.extend(
+            str(symbol.get("path")) for symbol in symbols if isinstance(symbol, Mapping)
+        )
+        if isinstance(anchor, Mapping):
+            referenced.append(str(anchor.get("path")))
+        for path in referenced:
+            if not _is_sha256(digests.get(path)):
+                errors.append("source_identity_missing")
+                break
+            if not isinstance(line_counts.get(path), int) or int(line_counts[path]) < 1:
+                errors.append("source_identity_missing")
+                break
     if len(ids) != len(set(ids)):
         errors.append("duplicate_case_id")
+    if len(strata) < 3:
+        errors.append("insufficient_strata")
     if labels is not None:
         errors.extend(validate_labels(suite, labels))
     return list(dict.fromkeys(errors))
@@ -174,33 +267,61 @@ def validate_labels(
     """Validate the private oracle preflight against the label-free suite."""
 
     errors: list[str] = []
-    suite_ids = {str(item.get("id")) for item in suite.get("cases") or [] if isinstance(item, dict)}
+    suite_cases = {
+        str(item.get("id")): item
+        for item in suite.get("cases") or []
+        if isinstance(item, dict)
+    }
     by_case = _label_cases(labels)
-    if set(by_case) != suite_ids:
+    if set(by_case) != set(suite_cases):
         errors.append("label_case_set_mismatch")
     for case_id, label in by_case.items():
         if not isinstance(label, Mapping):
             errors.append("label_malformed")
             continue
+        suite_case = suite_cases.get(case_id, {})
+        line_counts = suite_case.get("file_line_counts")
+        digests = suite_case.get("file_digests")
+        if not isinstance(line_counts, Mapping) or not isinstance(digests, Mapping):
+            errors.append("source_identity_missing")
+            line_counts = line_counts if isinstance(line_counts, Mapping) else {}
+            digests = digests if isinstance(digests, Mapping) else {}
         files = label.get("relevant_files") or []
         symbols = label.get("relevant_symbols") or []
         deps = label.get("required_dependencies") or []
         if not files and not symbols and not deps:
             errors.append("empty_denominator")
-        if not _unique_keys(files, str):
+        if not _unique_keys(files, str) or any(not isinstance(f, str) or not f for f in files):
             errors.append("duplicate_file_id")
+        if not _unique_keys(symbols, lambda symbol: _symbol_key(symbol)):
+            errors.append("duplicate_symbol_id")
+        for symbol in symbols:
+            if not _symbol_ok(symbol) or not _interval_in_bounds(symbol, line_counts):
+                errors.append("symbol_interval_invalid")
+                break
         if not _unique_keys(deps, lambda dep: json.dumps(dep, sort_keys=True)):
             errors.append("duplicate_dependency")
-        for dep in deps:
-            if not isinstance(dep, Mapping) or not _interval_ok(dep):
-                errors.append("invalid_required_interval")
-                break
-        if label.get("dependency_heavy"):
+        if label.get("dependency_heavy") or suite_case.get("dependency_heavy"):
             if len(deps) < 2:
                 errors.append("dependency_heavy_underlabeled")
+        for dep in deps:
+            if not isinstance(dep, Mapping) or not _interval_in_bounds(dep, line_counts):
+                errors.append("invalid_required_interval")
+                break
         anchor = label.get("edit_anchor")
-        if not isinstance(anchor, Mapping) or not _interval_ok(anchor):
+        if not isinstance(anchor, Mapping) or not _interval_in_bounds(anchor, line_counts):
             errors.append("edit_anchor_invalid")
+        referenced = list(files)
+        referenced.extend(str(dep.get("path")) for dep in deps if isinstance(dep, Mapping))
+        referenced.extend(
+            str(symbol.get("path")) for symbol in symbols if isinstance(symbol, Mapping)
+        )
+        if isinstance(anchor, Mapping):
+            referenced.append(str(anchor.get("path")))
+        for path in referenced:
+            if not _is_sha256(digests.get(path)):
+                errors.append("source_identity_missing")
+                break
     return list(dict.fromkeys(errors))
 
 
@@ -209,7 +330,10 @@ def union_spans(spans: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
     by_key: dict[tuple[str, str], list[tuple[int, int]]] = {}
     for span in spans:
-        key = (str(span["path"]), str(span.get("text_digest") or ""))
+        key = (
+            str(span["path"]),
+            str(span.get("source_digest") or span.get("text_digest") or ""),
+        )
         by_key.setdefault(key, []).append((int(span["start_line"]), int(span["end_line"])))
     merged: list[dict[str, Any]] = []
     for (path, digest), ranges in sorted(by_key.items()):
@@ -284,69 +408,72 @@ def _symbol_key(item: Mapping[str, Any] | Sequence[Any]) -> str:
 
 def rank_covered_files(
     spans: Sequence[Mapping[str, Any]],
-    relevant: Sequence[str],
+    relevant: Sequence[str] | None = None,
 ) -> list[str]:
-    """Order fully covered relevant files by earliest contributing span."""
+    """Rank every delivered file by its earliest contributing span.
 
-    covered: list[tuple[int, str]] = []
-    for file_id in relevant:
-        earliest = None
-        for index, span in enumerate(spans):
-            if span["path"] == file_id and interval_covered(
-                spans,
-                path=str(file_id),
-                start_line=int(span["start_line"]),
-                end_line=int(span["end_line"]),
-            ):
-                # Presence alone is insufficient; require at least one covered interval.
-                earliest = index if earliest is None else min(earliest, index)
-        if earliest is None:
-            for index, span in enumerate(spans):
-                if span["path"] == file_id:
-                    earliest = index if earliest is None else min(earliest, index)
-        if earliest is not None:
-            covered.append((earliest, file_id))
-    covered.sort(key=lambda item: (item[0], item[1]))
-    return [item[1] for item in covered]
+    ``relevant`` is accepted for API compatibility but never used to select or
+    order candidates; relevance is intersected only by precision/recall.
+    """
+
+    del relevant
+    ordered: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for index, span in enumerate(spans):
+        path = str(span.get("path") or "")
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        ordered.append((index, path))
+    ordered.sort(key=lambda item: (item[0], item[1]))
+    return [path for _index, path in ordered]
 
 
 def rank_covered_symbols(
     spans: Sequence[Mapping[str, Any]],
-    relevant_symbols: Sequence[Mapping[str, Any] | Sequence[Any]],
+    relevant_symbols: Sequence[Mapping[str, Any] | Sequence[Any]] | None = None,
     delivered_symbol_ids: Sequence[Sequence[Any]] | None = None,
 ) -> list[str]:
-    """Rank symbols whose declaration header line is fully covered."""
+    """Rank every delivered symbol by earliest covering span, then canonical ID."""
 
-    covered: list[tuple[int, str]] = []
-    delivered = {
-        _symbol_key(item)
-        for item in (delivered_symbol_ids or [])
-    }
-    for symbol in relevant_symbols:
-        key = _symbol_key(symbol)
-        if isinstance(symbol, Mapping):
-            path = str(symbol["path"])
-            start = int(symbol.get("definition_start_line") or symbol.get("start_line"))
-            end = int(symbol.get("end_line") or start)
+    del relevant_symbols
+    ordered: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for item in delivered_symbol_ids or []:
+        if isinstance(item, Mapping):
+            path = str(item.get("path") or "")
+            start = int(
+                item.get("definition_start_line")
+                or item.get("start_line")
+                or 0
+            )
+            end = int(item.get("end_line") or start)
+        elif isinstance(item, Sequence) and len(item) >= 3:
+            path = str(item[0])
+            start = int(item[2])
+            end = int(item[3]) if len(item) >= 4 else start
         else:
-            path = str(symbol[0])
-            start = int(symbol[2])
-            end = start
-        if not interval_covered(spans, path=path, start_line=start, end_line=end):
             continue
-        if delivered and key not in delivered:
-            # Map-only / non-source matches never enter the rank.
+        key = _symbol_key(item)
+        if not path or key in seen:
+            continue
+        if not interval_covered(spans, path=path, start_line=start, end_line=end):
             continue
         earliest = None
         for index, span in enumerate(spans):
-            if span["path"] != path:
+            if str(span.get("path")) != path:
                 continue
-            if int(span["start_line"]) <= start and int(span["end_line"]) >= end:
+            if (
+                int(span.get("start_line", 0)) <= start
+                and int(span.get("end_line", 0)) >= end
+            ):
                 earliest = index if earliest is None else min(earliest, index)
-        if earliest is not None:
-            covered.append((earliest, key))
-    covered.sort(key=lambda item: (item[0], item[1]))
-    return [item[1] for item in covered]
+        if earliest is None:
+            continue
+        seen.add(key)
+        ordered.append((earliest, key))
+    ordered.sort(key=lambda item: (item[0], item[1]))
+    return [key for _index, key in ordered]
 
 
 def score_pair(
@@ -545,6 +672,7 @@ def _repeat_signature(record: Mapping[str, Any]) -> str:
         {
             "status": record.get("status"),
             "spans": record.get("spans") or [],
+            "messages_digest": canonical_digest(record.get("messages") or []),
             "context_bytes": record.get("context_bytes"),
             "canonical_message_bytes": record.get("canonical_message_bytes"),
             "estimated_input_tokens": record.get("estimated_input_tokens"),
@@ -564,16 +692,21 @@ def validate_capture_index(
     suite_path: Path,
     schedule_path: Path,
     evidence_root: Path,
+    config_digest: str | None = None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Validate the sealed index, rehashing captures and checking six slots."""
 
     errors: list[str] = []
     if index.get("schema") != CAPTURE_INDEX_SCHEMA:
         return ["holdout_invalid"], []
-    if index.get("suite_digest") != sha256_file(suite_path):
+    suite_digest = sha256_file(suite_path)
+    schedule_digest = sha256_file(schedule_path)
+    if index.get("suite_digest") != suite_digest:
         errors.append("holdout_invalid")
-    if index.get("schedule_digest") != sha256_file(schedule_path):
+    if index.get("schedule_digest") != schedule_digest:
         errors.append("holdout_invalid")
+    if config_digest is not None and index.get("config_digest") != config_digest:
+        errors.append("scope_or_budget_violation")
     suite = _load_json(suite_path)
     schedule = _load_json(schedule_path)
     scheduled = schedule.get("cases")
@@ -609,6 +742,19 @@ def validate_capture_index(
         if str(capture.get("case_id")) != str(slot.get("case_id")):
             errors.append("capture_nondeterministic")
             continue
+        if capture.get("runtime_mode") != "installed-wheel":
+            errors.append("installed_wheel_unverified")
+        if capture.get("release_capable") is not True:
+            errors.append("installed_wheel_unverified")
+        if capture.get("suite_digest") != suite_digest:
+            errors.append("holdout_invalid")
+        if capture.get("schedule_digest") != schedule_digest:
+            errors.append("holdout_invalid")
+        if config_digest is not None and capture.get("config_digest") != config_digest:
+            errors.append("scope_or_budget_violation")
+        expected_wheel = index.get("wheel_sha256")
+        if expected_wheel and capture.get("wheel_sha256") != expected_wheel:
+            errors.append("installed_wheel_unverified")
         records = capture.get("records") or []
         observed = {
             (int(item.get("repeat", 0)), int(item.get("ordinal", 0)), str(item.get("arm")))
@@ -626,24 +772,55 @@ def validate_capture_index(
             {},
         )
         allowed = {str(item) for item in (suite_case.get("allowed_readable") or [])}
+        source_digests = suite_case.get("file_digests") or {}
         max_bytes = suite_case.get("max_context_bytes")
         max_tokens = suite_case.get("max_input_tokens")
         for record in records:
             if not isinstance(record, Mapping):
                 continue
-            if not record.get("observation_digest") or not record.get("namespace_role"):
+            messages = record.get("messages")
+            if not isinstance(messages, list) or not messages:
+                errors.append("measurement_incomplete")
+            else:
+                expected_bytes = len(
+                    json.dumps(
+                        {"messages": messages},
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        ensure_ascii=True,
+                        allow_nan=False,
+                    ).encode("utf-8")
+                )
+                if record.get("canonical_message_bytes") != expected_bytes:
+                    errors.append("measurement_incomplete")
+                if record.get("estimated_input_tokens") != expected_bytes + 64:
+                    errors.append("measurement_incomplete")
+            expected_role = (
+                f"capture:{record.get('arm')}:r{record.get('repeat')}:o{record.get('ordinal')}"
+            )
+            if (
+                not record.get("observation_digest")
+                or record.get("namespace_role") != expected_role
+            ):
                 errors.append("namespace_observation_missing")
             scope = {str(item) for item in (record.get("scope_paths") or [])}
             if allowed and not scope <= allowed:
                 errors.append("scope_or_budget_violation")
             if max_bytes is not None and int(record.get("context_bytes") or 0) > int(max_bytes):
                 errors.append("scope_or_budget_violation")
-            if (
-                max_tokens is not None
-                and isinstance(record.get("estimated_input_tokens"), int)
-                and int(record["estimated_input_tokens"]) > int(max_tokens)
-            ):
-                errors.append("scope_or_budget_violation")
+            if max_tokens is not None:
+                tokens = record.get("estimated_input_tokens")
+                if not isinstance(tokens, int) or tokens > int(max_tokens):
+                    errors.append("scope_or_budget_violation")
+            for span in record.get("spans") or []:
+                if not isinstance(span, Mapping):
+                    errors.append("holdout_invalid")
+                    break
+                path_value = str(span.get("path"))
+                expected_digest = source_digests.get(path_value)
+                if expected_digest and span.get("source_digest") != expected_digest:
+                    errors.append("fixture_changed")
+                    break
         for arm in ("v1", "v2"):
             signatures = {
                 _repeat_signature(item)
@@ -682,6 +859,15 @@ def score_index(
             if set(by_arm) != {"v1", "v2"}:
                 reason_codes.append("pair_incomplete")
                 continue
+            for record in by_arm.values():
+                if (
+                    not isinstance(record.get("canonical_message_bytes"), int)
+                    or not isinstance(record.get("estimated_input_tokens"), int)
+                    or not isinstance(record.get("messages"), list)
+                    or not record.get("messages")
+                ):
+                    reason_codes.append("measurement_incomplete")
+                    break
             scored = score_pair(
                 capture={"case_id": case_id, "records": list(by_arm.values())},
                 labels=labels_for_case,
@@ -773,6 +959,8 @@ def build_blind_receipt(
         },
         "gates": dict(score.get("gates") or {}),
         "arms": dict(score.get("arms") or {}),
+        "synthetic": False,
+        "release_capable": True,
     }
 
 
@@ -823,6 +1011,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     score_cmd.add_argument("--run-id", required=True)
     score_cmd.add_argument("--artifact-id", required=True)
     score_cmd.add_argument("--commit", default=None)
+    score_cmd.add_argument("--tree", default=None)
     score_cmd.add_argument("--wheel-sha256", default=None)
     score_cmd.add_argument("--suite-digest", required=True)
     score_cmd.add_argument("--schedule-digest", required=True)
@@ -893,21 +1082,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         index = _load_json(capture_path)
         errors = validate_suite(suite, labels)
         errors.extend(_validate_schedule_shape(schedule, suite))
+        if args.suite_digest != sha256_file(suite_path):
+            errors.append("holdout_invalid")
+        if args.schedule_digest != sha256_file(schedule_path):
+            errors.append("holdout_invalid")
         oracle_commitment = None
-        if args.oracle_nonce:
+        if args.oracle_nonce and args.expected_oracle_commitment:
             oracle_commitment = commit_oracle(labels, str(args.oracle_nonce))
-            if (
-                args.expected_oracle_commitment
-                and oracle_commitment != args.expected_oracle_commitment
-            ):
+            if oracle_commitment != args.expected_oracle_commitment:
                 errors.append("holdout_invalid")
-        elif args.expected_oracle_commitment:
+        else:
+            errors.append("holdout_invalid")
+        if not args.commit or not args.wheel_sha256:
             errors.append("holdout_invalid")
         index_errors, captures = validate_capture_index(
             index,
             suite_path=suite_path,
             schedule_path=schedule_path,
             evidence_root=evidence_root,
+            config_digest=args.config_digest,
         )
         errors.extend(index_errors)
         seal = _load_json(seal_path)
@@ -918,6 +1111,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             or seal.get("artifact_id") != args.artifact_id
         ):
             errors.append("holdout_invalid")
+        for key in ("commit", "tree", "wheel_sha256", "config_digest"):
+            expected = getattr(args, key)
+            if expected is not None and seal.get(key) != expected:
+                errors.append("holdout_invalid")
         if errors:
             scored = {
                 "ok": False,
@@ -971,22 +1168,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"ok": scored.get("ok"), "status": receipt["envelope"]["status"]}, sort_keys=True))
         return 0 if scored.get("ok") else 1
 
-    scored = score_pair(capture=_load_json(capture_path), labels=labels)
-    receipt = build_blind_receipt(
-        run_id=args.run_id,
-        artifact_id=args.artifact_id,
-        commit=args.commit,
-        wheel_sha256=args.wheel_sha256,
-        suite_digest=args.suite_digest,
-        capture_digest=sha256_file(capture_path),
-        score=scored,
-        schedule_digest=args.schedule_digest,
+    print(
+        json.dumps(
+            {
+                "ok": False,
+                "error": "release_score_inputs_incomplete",
+                "detail": "suite, schedule, seal, score-output and evidence-root are required",
+            },
+            sort_keys=True,
+        )
     )
-    receipt["latency"] = scored.get("latency") or {}
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    print(json.dumps({"ok": scored.get("ok"), "status": receipt["envelope"]["status"]}, sort_keys=True))
-    return 0 if scored.get("ok") else 1
+    return 2
 
 
 if __name__ == "__main__":
