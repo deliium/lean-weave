@@ -41,10 +41,12 @@ def _force_rg(monkeypatch):
 
 
 def test_python_and_rg_are_equivalent(search_repo, monkeypatch):
-    _force_python(monkeypatch)
-    python_result = search(search_repo, "alpha")
-    _force_rg(monkeypatch)
-    rg_result = search(search_repo, "alpha")
+    with monkeypatch.context() as python_patch:
+        _force_python(python_patch)
+        python_result = search(search_repo, "alpha")
+    with monkeypatch.context() as rg_patch:
+        _force_rg(rg_patch)
+        rg_result = search(search_repo, "alpha")
     assert python_result.backend == "python"
     assert rg_result.backend == "rg"
     assert [(h.path, h.line, h.text) for h in python_result.hits] == [

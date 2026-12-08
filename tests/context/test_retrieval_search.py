@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -20,11 +21,17 @@ def _force_python(monkeypatch):
 
 
 def _force_rg(monkeypatch):
-    executable = __import__("shutil").which("rg")
+    executable = shutil.which("rg")
     if executable is None:
         pytest.skip("ripgrep is not installed")
     monkeypatch.setattr(search_module.shutil, "which", lambda name: executable)
     return executable
+
+
+def _stub_rg(monkeypatch):
+    """Pretend rg exists without touching the binary; callers mock execution."""
+
+    monkeypatch.setattr(search_module.shutil, "which", lambda name: "/nonexistent/rg")
 
 
 def test_prepare_query_phrase_alias_and_expansion():
@@ -64,10 +71,12 @@ def test_snapshot_backends_agree_on_masks(monkeypatch):
     primary = ("alpha",)
     expanded = ("beta",)
 
-    _force_python(monkeypatch)
-    python_result = search_snapshot_literals(lines, phrase, primary, expanded)
-    _force_rg(monkeypatch)
-    rg_result = search_snapshot_literals(lines, phrase, primary, expanded)
+    with monkeypatch.context() as python_patch:
+        _force_python(python_patch)
+        python_result = search_snapshot_literals(lines, phrase, primary, expanded)
+    with monkeypatch.context() as rg_patch:
+        _force_rg(rg_patch)
+        rg_result = search_snapshot_literals(lines, phrase, primary, expanded)
 
     assert python_result.backend == "python"
     assert rg_result.backend == "rg"
@@ -147,7 +156,7 @@ def test_file_anchors_capped_but_masks_cover_all_lines(monkeypatch):
 
 
 def test_malformed_rg_discards_partial_before_python(monkeypatch):
-    _force_rg(monkeypatch)
+    _stub_rg(monkeypatch)
     lines = {"a.py": ["alpha", "beta"]}
     callbacks: list[tuple[str, int]] = []
 

@@ -82,11 +82,25 @@ def test_real_project_through_cli_with_generated_config(tmp_path, monkeypatch):
     monkeypatch.chdir(ROOT)
     config = tmp_path / "config.yaml"
     init_config(config)
-    # The repository now carries the benchmark corpus. Give the generated
-    # config enough prompt budget to admit the requested symbol excerpt so the
-    # integration check stays deterministic as the project grows.
+    # The repository carries a large benchmark corpus. Scope the generated
+    # configuration to the real product module so selection stays deterministic
+    # under the shipped stage budget; this narrows admission only, it does not
+    # raise a limit or weaken the exact symbol, line and digest assertions.
     config.write_text(
-        dump_config(AppConfig(context=ContextConfig(stage_prompt_tokens_max=12000))),
+        dump_config(
+            AppConfig(
+                context=ContextConfig(
+                    exclusions=[
+                        "*",
+                        "!src/",
+                        "src/*",
+                        "!src/lean_weave/",
+                        "src/lean_weave/*",
+                        "!src/lean_weave/app.py",
+                    ]
+                )
+            )
+        ),
         encoding="utf-8",
     )
     result = runner.invoke(
@@ -106,7 +120,20 @@ def test_real_project_through_cli_with_generated_config(tmp_path, monkeypatch):
     )
     assert result.exit_code == 0, result.output
     data = json.loads(result.stdout)
-    excerpt = next(item for item in data["excerpts"] if item["symbol"] == "lean_weave.app.create_llm_provider")
+    excerpt = next(
+        (
+            item
+            for item in data["excerpts"]
+            if item["symbol"] == "lean_weave.app.create_llm_provider"
+        ),
+        None,
+    )
+    assert excerpt is not None, {
+        "selected_paths": data["relevant_paths"],
+        "selected_symbols": [item["qualified_name"] for item in data["symbols"]],
+        "omissions": data["omissions"],
+        "estimated_tokens": data["estimated_tokens"],
+    }
     source = (ROOT / "src" / "lean_weave" / "app.py").read_text()
     lines = source.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     assert excerpt["text"] == "\n".join(

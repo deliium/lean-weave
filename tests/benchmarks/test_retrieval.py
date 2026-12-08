@@ -35,8 +35,24 @@ def test_cases_are_well_formed():
     assert not any(case.id.startswith("holdout_") for case in cases)
     kinds = {case.task_kind for case in cases}
     assert {"bugfix", "feature", "refactor", "test"} <= kinds
-    historical = json.loads(HISTORICAL_CASES.read_text(encoding="utf-8"))
-    assert any(item.get("split") == "holdout" for item in historical)
+
+
+def test_development_catalog_never_opens_historical_labels(monkeypatch):
+    """Historical catalogs are archival: loading development cases must not read them."""
+
+    original_open = Path.open
+
+    def guarded_open(self, *args, **kwargs):
+        if Path(self) == HISTORICAL_CASES:
+            raise AssertionError(
+                "development catalog loading must not open historical labels"
+            )
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guarded_open)
+    cases = load_cases()
+    assert cases
+    assert HISTORICAL_CASES.is_file()
 
 
 def test_precision_recall_helpers():

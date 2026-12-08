@@ -8,7 +8,13 @@ from pathlib import Path
 import pytest
 
 from lean_weave.config.models import ContextCacheConfig, ContextConfig
-from lean_weave.context_cache import ArtifactKind, CacheKey, CacheProof
+from lean_weave.context_cache import (
+    ArtifactKind,
+    CacheHealth,
+    CacheKey,
+    CacheProof,
+)
+from lean_weave.context_cache import service as service_module
 from lean_weave.context_cache.service import SqliteContextCache
 
 
@@ -66,6 +72,53 @@ def test_roundtrip_and_miss(cache: SqliteContextCache):
     other = cache.lookup(_key("a"), _proof("b"), codec=codec)
     assert other.result.value == "invalidated"
     assert other.reason.value == "stale_proof"
+
+
+class _ScriptedInspection:
+    """Wrap a store and replay inspect outcomes before delegating."""
+
+    def __init__(self, store, outcomes: list[CacheHealth]) -> None:
+        self._store = store
+        self._outcomes = list(outcomes)
+
+    def inspect(self, *args, **kwargs):
+        if self._outcomes:
+            return (self._outcomes.pop(0), None)
+        return self._store.inspect(*args, **kwargs)
+
+    def publish(self, rows, events):
+        return self._store.publish(rows, events)
+
+    def __getattr__(self, name):
+        return getattr(self._store, name)
+
+
+def test_transient_unavailable_publish_inspection_retries(cache, monkeypatch):
+    codec = JsonCodec()
+    monkeypatch.setattr(service_module, "_sleep_short", lambda: None)
+    assert cache.publish(_key("a"), _proof("a"), {"v": 1}, codec=codec) is True
+    real_store = cache._store
+    scripted_store = _ScriptedInspection(
+        real_store(cache._location()), [CacheHealth.UNAVAILABLE]
+    )
+
+    monkeypatch.setattr(cache, "_store", lambda location: scripted_store)
+    assert cache.publish(_key("b"), _proof("b"), {"v": 2}, codec=codec) is True
+    assert cache.lookup(_key("b"), _proof("b"), codec=codec).hit
+
+
+def test_persistent_unavailable_publish_inspection_bypasses(cache, monkeypatch):
+    codec = JsonCodec()
+    monkeypatch.setattr(service_module, "_sleep_short", lambda: None)
+    assert cache.publish(_key("a"), _proof("a"), {"v": 1}, codec=codec) is True
+    real_store = cache._store
+    scripted_store = _ScriptedInspection(
+        real_store(cache._location()), [CacheHealth.UNAVAILABLE] * 100
+    )
+
+    monkeypatch.setattr(cache, "_store", lambda location: scripted_store)
+    assert cache.publish(_key("b"), _proof("b"), {"v": 2}, codec=codec) is False
+    assert cache.lookup(_key("b"), _proof("b"), codec=codec).result.value == "miss"
 
 
 def test_status_and_stats_are_read_only(cache: SqliteContextCache):

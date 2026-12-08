@@ -522,6 +522,11 @@ class SqliteContextCache:
                     prepare = True
                 elif version == 1:
                     migrate = True
+                elif health is CacheHealth.UNAVAILABLE:
+                    # A transient journal or lock can make publish inspection
+                    # unavailable; retry outside the shared lease instead of
+                    # silently bypassing the write.
+                    raise CodeIndexError("storage_unavailable")
                 elif health is not CacheHealth.READY:
                     return False
         if prepare:
