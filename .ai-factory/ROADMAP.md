@@ -14,6 +14,7 @@
 - [x] **Thin CLI** — Feature start/resume/status commands wired to orchestrator; keep `lean_weave:main` canonical
 - [x] **End-to-end MVP feature loop** — Offline CLI/worktree acceptance and token baseline corpus (live DeepSeek capture optional; see `docs/mvp1-readiness.md`)
 - [x] **V2 - Context Intelligence** — Persistent incremental code index and compact repository maps (`wl index` / `wl map`); optional indexed context preview; no embeddings or LangGraph
+- [ ] **V3 - Client Integration** — Client-neutral `FeatureService` and optional local MCP stdio adapter with terminal approval delivered (v3-02, v3-03); OpenCode client integration (v3-04) in progress; no second orchestrator, provider loop, or durable jobs
 - [ ] **Hardening** — Prompt-injection allowlists, executor path canonicalization, git-present isolation when `.git` exists
 - [ ] **Optional LangGraph revisit** — Only if HITL/branching complexity justifies ADR-002 revisit
 
