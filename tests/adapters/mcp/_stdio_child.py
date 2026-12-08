@@ -13,14 +13,25 @@ from tests.integration.support import final_response, plan_response
 
 
 class GatedProvider(MockLLMProvider):
-    def __init__(self, script, entered: str, release: str, print_stdout: bool):
+    def __init__(
+        self,
+        script,
+        entered: str,
+        release: str,
+        print_stdout: bool,
+        sends: str | None = None,
+    ):
         super().__init__(script)
         self._entered = entered
         self._release = release
         self._print_stdout = print_stdout
+        self._sends = sends
         self._blocked = False
 
     def complete(self, request):
+        if self._sends is not None:
+            with open(self._sends, "a", encoding="utf-8") as signal:
+                signal.write("send\n")
         if not self._blocked:
             self._blocked = True
             if self._print_stdout:
@@ -41,12 +52,18 @@ def main() -> None:
     config = Path(os.environ["LW_TEST_CONFIG"])
     grants = frozenset(os.environ["LW_TEST_GRANTS"].split(","))
     mode = os.environ.get("LW_TEST_MODE", "start")
-    provider = GatedProvider(
-        [plan_response(), final_response()] if mode == "start" else [final_response()],
-        os.environ["LW_TEST_ENTERED"],
-        os.environ["LW_TEST_RELEASE"],
-        os.environ.get("LW_TEST_PRINT") == "1",
-    )
+    if mode == "nosend":
+        provider = MockLLMProvider([])
+    else:
+        provider = GatedProvider(
+            [plan_response(), final_response()]
+            if mode == "start"
+            else [final_response()],
+            os.environ["LW_TEST_ENTERED"],
+            os.environ["LW_TEST_RELEASE"],
+            os.environ.get("LW_TEST_PRINT") == "1",
+            os.environ.get("LW_TEST_SENDS"),
+        )
     service = FeatureService(
         WorkspaceScope(workspace, grants, config), llm_provider=provider
     )

@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import subprocess
 import sys
 import threading
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 import anyio
 import mcp_types as types
 import pytest
 from mcp.client import Client
+from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters
 from mcp.shared.message import ServerMessageMetadata, SessionMessage
 
@@ -20,8 +23,10 @@ from lean_weave.adapters.mcp import stdio
 from lean_weave.errors import ProviderError
 from lean_weave.integration import FeatureService, WorkspaceScope
 from lean_weave.providers.mock import MockLLMProvider
+from lean_weave.workflow.session import FeatureSession
 from lean_weave.worktree import registry as worktree_registry
 
+from tests.adapters.mcp._wire_probe import APP_CANARY, DESCENDANT_CANARY
 from tests.integration.support import (
     make_config,
     make_parser,
@@ -31,6 +36,7 @@ from tests.integration.support import (
 
 REPO_ROOT = Path(__file__).parents[3]
 CHILD = Path(__file__).with_name("_stdio_child.py")
+PROBE = Path(__file__).with_name("_wire_probe.py")
 ALL = frozenset(
     {"read", "start_auto", "start_review", "resume", "approve", "cancel"}
 )
@@ -39,6 +45,97 @@ KEY = "k" * 16
 
 def _run(coro):
     return anyio.run(lambda: coro)
+
+
+def _transport_code(action) -> str:
+    with pytest.raises(stdio.TransportClosed) as failure:
+        action()
+    return failure.value.code
+
+
+# ---------------------------------------------------------------------------
+# Descriptor admission
+# ---------------------------------------------------------------------------
+
+
+def test_local_wire_admits_fifos_and_rejects_reversed_access(tmp_path: Path):
+    read_fd, write_fd = os.pipe()
+    fifo_path = tmp_path / "wire.fifo"
+    os.mkfifo(fifo_path)
+    fifo_fd = os.open(fifo_path, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        assert stdio._require_local_wire(read_fd, writable=False) == "fifo"
+        assert stdio._require_local_wire(write_fd, writable=True) == "fifo"
+        assert stdio._require_local_wire(fifo_fd, writable=False) == "fifo"
+        assert stdio._require_local_wire(fifo_fd, writable=True) == "fifo"
+        assert (
+            _transport_code(
+                lambda: stdio._require_local_wire(read_fd, writable=True)
+            )
+            == "wire_required"
+        )
+        assert (
+            _transport_code(
+                lambda: stdio._require_local_wire(write_fd, writable=False)
+            )
+            == "wire_required"
+        )
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+        os.close(fifo_fd)
+
+
+def test_local_wire_rejects_regular_and_character_descriptors(tmp_path: Path):
+    regular_fd = os.open(tmp_path / "regular.bin", os.O_RDWR | os.O_CREAT)
+    devnull_fd = os.open(os.devnull, os.O_RDWR)
+    try:
+        assert (
+            _transport_code(
+                lambda: stdio._require_local_wire(regular_fd, writable=False)
+            )
+            == "wire_required"
+        )
+        assert (
+            _transport_code(
+                lambda: stdio._require_local_wire(devnull_fd, writable=True)
+            )
+            == "wire_required"
+        )
+        assert (
+            _transport_code(
+                lambda: stdio._require_local_wire(9999, writable=False)
+            )
+            == "wire_unavailable"
+        )
+    finally:
+        os.close(regular_fd)
+        os.close(devnull_fd)
+
+
+def test_local_wire_admits_only_connected_unix_streams(tmp_path: Path):
+    first, second = socket.socketpair()
+    datagram = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    unconnected = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    internet = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(tmp_path / "listen.sock"))
+    listener.listen(1)
+    try:
+        assert stdio._require_local_wire(first.fileno(), writable=False) == "socket"
+        assert stdio._require_local_wire(first.fileno(), writable=True) == "socket"
+        for rejected in (datagram, unconnected, internet, listener):
+            assert (
+                _transport_code(
+                    lambda rejected=rejected: stdio._require_local_wire(
+                        rejected.fileno(), writable=False
+                    )
+                )
+                == "wire_required"
+            )
+    finally:
+        for sock in (first, second, datagram, unconnected, internet, listener):
+            sock.close()
 
 
 # ---------------------------------------------------------------------------
@@ -405,6 +502,279 @@ def _cli_params(repo: Path, *extra: str) -> StdioServerParameters:
     )
 
 
+@asynccontextmanager
+async def _socket_streams(read_socket, write_socket):
+    read_writer, read_stream = anyio.create_memory_object_stream(0)
+    write_stream, write_reader = anyio.create_memory_object_stream(0)
+
+    async def reader():
+        buffer = b""
+        async with read_writer:
+            while True:
+                try:
+                    chunk = read_socket.recv(65536)
+                except BlockingIOError:
+                    await anyio.wait_readable(read_socket)
+                    continue
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                buffer += chunk
+                while b"\n" in buffer:
+                    line, _, buffer = buffer.partition(b"\n")
+                    if not line.strip():
+                        continue
+                    try:
+                        message = types.jsonrpc_message_adapter.validate_json(
+                            line, by_name=False
+                        )
+                    except ValueError as exc:
+                        await read_writer.send(exc)
+                        continue
+                    await read_writer.send(SessionMessage(message))
+
+    async def writer():
+        async with write_reader:
+            async for item in write_reader:
+                data = (
+                    item.message.model_dump_json(by_alias=True, exclude_unset=True)
+                    + "\n"
+                ).encode("utf-8")
+                while data:
+                    try:
+                        written = write_socket.send(data)
+                    except BlockingIOError:
+                        await anyio.wait_writable(write_socket)
+                        continue
+                    except OSError:
+                        return
+                    data = data[written:]
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(reader)
+        tg.start_soon(writer)
+        try:
+            yield read_stream, write_stream
+        finally:
+            await read_stream.aclose()
+            await write_stream.aclose()
+            tg.cancel_scope.cancel()
+
+
+def _spawn_cli_on_sockets(
+    params: StdioServerParameters, in_socket, out_socket
+) -> subprocess.Popen:
+    env = os.environ.copy()
+    env.update(params.env or {})
+    return subprocess.Popen(
+        [params.command, *params.args],
+        stdin=in_socket,
+        stdout=out_socket,
+        stderr=subprocess.PIPE,
+        env=env,
+        cwd=params.cwd,
+        start_new_session=True,
+    )
+
+
+def _probe_env(**extra: str) -> dict[str, str]:
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        value
+        for value in (
+            str(REPO_ROOT),
+            str(REPO_ROOT / "src"),
+            os.environ.get("PYTHONPATH", ""),
+        )
+        if value
+    )
+    env.update(extra)
+    return env
+
+
+def _run_probe(mode: str, in_fd: int, out_fd: int) -> tuple[dict, bytes]:
+    result_read, result_write = os.pipe()
+    env = _probe_env(
+        LW_PROBE_MODE=mode,
+        LW_PROBE_IN_FD=str(in_fd),
+        LW_PROBE_OUT_FD=str(out_fd),
+        LW_PROBE_RESULT_FD=str(result_write),
+    )
+    process = subprocess.Popen(
+        [sys.executable, str(PROBE)],
+        env=env,
+        pass_fds=(in_fd, out_fd, result_write),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    os.close(result_write)
+    try:
+        _, stderr = process.communicate(timeout=30)
+        chunks = []
+        while True:
+            chunk = os.read(result_read, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(result_read)
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    assert process.returncode == 0, (process.returncode, stderr)
+    return json.loads(b"".join(chunks)), stderr
+
+
+@asynccontextmanager
+async def _socket_child(params: StdioServerParameters):
+    child_in, parent_in = socket.socketpair()
+    child_out, parent_out = socket.socketpair()
+    child_in.setblocking(False)
+    child_out.setblocking(False)
+    process = _spawn_cli_on_sockets(params, child_in, child_out)
+    child_in.close()
+    child_out.close()
+    parent_in.setblocking(False)
+    parent_out.setblocking(False)
+    try:
+        async with _socket_streams(parent_out, parent_in) as streams:
+            yield streams, parent_in, parent_out, process
+    finally:
+        with suppress(OSError):
+            parent_in.close()
+        with suppress(OSError):
+            parent_out.close()
+        if process.poll() is None:
+            process.terminate()
+        with suppress(subprocess.TimeoutExpired):
+            process.communicate(timeout=5)
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+
+
+def test_real_cli_accepts_connected_unix_stream_pair(tmp_path: Path):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+    feature_id = _review_feature(repo, config)
+    params = _cli_params(repo)
+    child_in, parent_in = socket.socketpair()
+    child_out, parent_out = socket.socketpair()
+    child_in.setblocking(False)
+    child_out.setblocking(False)
+    process = _spawn_cli_on_sockets(params, child_in, child_out)
+    child_in.close()
+    child_out.close()
+    parent_in.setblocking(False)
+    parent_out.setblocking(False)
+
+    async def scenario():
+        with anyio.fail_after(30):
+            async with _socket_streams(parent_out, parent_in) as (
+                read_stream,
+                write_stream,
+            ):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.discover()
+                    assert session.protocol_version == "2026-07-28"
+                    tools = await session.list_tools()
+                    assert [tool.name for tool in tools.tools] == [
+                        "status",
+                        "result",
+                        "diff",
+                        "approval_status",
+                    ]
+                    status = await session.call_tool(
+                        "status", {"feature_id": feature_id}
+                    )
+                    assert status.is_error is False
+                    assert status.structured_content["reason"] == "review_pending"
+
+    try:
+        anyio.run(scenario)
+    finally:
+        parent_in.close()
+        parent_out.close()
+        if process.poll() is None:
+            process.terminate()
+        with suppress(subprocess.TimeoutExpired):
+            process.communicate(timeout=5)
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+
+
+def test_socket_wire_diverts_stdout_and_private_descriptors():
+    in_child, in_parent = socket.socketpair()
+    out_child, out_parent = socket.socketpair()
+    try:
+        result, stderr = _run_probe(
+            "socket", in_child.fileno(), out_child.fileno()
+        )
+        assert result["mode"] == "socket"
+        assert result["private_fds"] == 2
+        assert result["cloexec"] == [True, True]
+        assert result["leaked"] == []
+        assert stderr.count(APP_CANARY.encode("utf-8")) == 1
+        assert stderr.count(DESCENDANT_CANARY.encode("utf-8")) == 1
+        out_parent.setblocking(False)
+        with suppress(BlockingIOError):
+            assert out_parent.recv(65536) == b""
+    finally:
+        for sock in (in_child, in_parent, out_child, out_parent):
+            sock.close()
+
+
+def test_duplicate_socket_endpoints_are_rejected():
+    child, parent = socket.socketpair()
+    try:
+        result, _ = _run_probe("duplicate", child.fileno(), child.fileno())
+        assert result["mode"] == "duplicate"
+        assert result["code"] == "wire_required"
+    finally:
+        child.close()
+        parent.close()
+
+
+def test_mixed_fifo_and_socket_wire_is_rejected():
+    read_fd, write_fd = os.pipe()
+    child, parent = socket.socketpair()
+    try:
+        result, _ = _run_probe("mixed", read_fd, child.fileno())
+        assert result["mode"] == "mixed"
+        assert result["code"] == "wire_required"
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+        child.close()
+        parent.close()
+
+
+@pytest.mark.parametrize(
+    ("mode", "code"),
+    [
+        ("second_duplicate", "wire_unavailable"),
+        ("blocking", "wire_unavailable"),
+        ("stdout", "diversion_failed"),
+    ],
+)
+def test_setup_failures_restore_the_original_wire(mode: str, code: str):
+    in_child, in_parent = socket.socketpair()
+    out_child, out_parent = socket.socketpair()
+    try:
+        result, _ = _run_probe(mode, in_child.fileno(), out_child.fileno())
+    finally:
+        in_child.close()
+        out_child.close()
+        in_parent.close()
+        out_parent.close()
+    assert result["code"] == code
+    assert result["after"]["ids"] == result["before"]["ids"]
+    assert result["after"]["flags"] == result["before"]["flags"]
+    assert result["after"]["open_count"] == result["before"]["open_count"]
+
+
 def test_cli_discovers_and_calls_status_against_real_fixture(tmp_path: Path):
     repo = make_repo(tmp_path)
     config = _config(tmp_path)
@@ -445,8 +815,10 @@ def _child_env(
 ):
     entered = repo.parent / "entered.fifo"
     release = repo.parent / "release.fifo"
-    os.mkfifo(entered)
-    os.mkfifo(release)
+    with suppress(FileExistsError):
+        os.mkfifo(entered)
+    with suppress(FileExistsError):
+        os.mkfifo(release)
     env = os.environ.copy()
     env["PYTHONPATH"] = os.pathsep.join(
         value
@@ -466,6 +838,7 @@ def _child_env(
             "LW_TEST_RELEASE": str(release),
             "LW_TEST_MODE": mode,
             "LW_TEST_PRINT": "1" if print_stdout else "0",
+            "LW_TEST_SENDS": str(repo.parent / "sends.log"),
             "DEEPSEEK_API_KEY": "",
         }
     )
@@ -499,6 +872,57 @@ async def _wait_entered(path: Path, event: anyio.Event) -> None:
 
 def _assert_marker(repo: Path, feature_id: str) -> None:
     assert worktree_registry.read_cancel_marker(repo / ".git", feature_id) is not None
+
+
+def _route_ids(repo: Path) -> tuple[str, ...]:
+    return worktree_registry.list_routing_ids(repo / ".git")
+
+
+def _sends(repo: Path) -> int:
+    path = repo.parent / "sends.log"
+    if not path.exists():
+        return 0
+    return path.read_text(encoding="utf-8").count("send")
+
+
+def _checkpoint_path(repo: Path, feature_id: str) -> Path:
+    record = FeatureSession(source_cwd=repo)._manager.lookup(feature_id)
+    return (
+        Path(record.worktree_root)
+        / record.state_dir
+        / "workflow"
+        / f"{feature_id}.json"
+    )
+
+
+def _managed_worktrees(repo: Path) -> list[str]:
+    common = repo / ".git"
+    parent = worktree_registry.worktree_parent(repo.resolve(), common)
+    if not parent.exists():
+        return []
+    return sorted(item.name for item in parent.iterdir() if item.is_dir())
+
+
+def _worktree_porcelain(repo: Path) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), "worktree", "list", "--porcelain"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+
+def _raw_send(connection: socket.socket, payload: dict) -> bool:
+    data = (json.dumps(payload) + "\n").encode("utf-8")
+    try:
+        connection.settimeout(1)
+        connection.sendall(data)
+    except OSError:
+        return False
+    finally:
+        with suppress(OSError):
+            connection.settimeout(0)
+    return True
 
 
 def test_busy_status_cancel_matrix_and_same_key_replay(tmp_path: Path):
@@ -650,6 +1074,318 @@ def test_protocol_cancellation_leaves_no_marker(tmp_path: Path):
         anyio.run(scenario)
     finally:
         _write_fifo(release)
+
+
+def test_client_wait_expiry_keeps_the_original_call_alive(tmp_path: Path):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+    grants = frozenset({"read", "start_review"})
+    params, entered, release = _child_env(repo, config, grants, mode="start")
+
+    async def scenario():
+        async with _socket_child(params) as (
+            (read_stream, write_stream),
+            _parent_in,
+            _parent_out,
+            process,
+        ):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.discover()
+                entered_event = anyio.Event()
+                ready = anyio.Event()
+                outcome: dict[str, object] = {}
+
+                async def call_start():
+                    try:
+                        outcome["value"] = await session.call_tool(
+                            "start",
+                            {
+                                "description": "edit a",
+                                "mode": "review",
+                                "idempotency_key": KEY,
+                            },
+                        )
+                    finally:
+                        ready.set()
+
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(_wait_entered, entered, entered_event)
+                    tg.start_soon(call_start)
+                    with anyio.fail_after(5):
+                        await entered_event.wait()
+                    feature_id = _route_ids(repo)[0]
+                    with anyio.move_on_after(0.2):
+                        await ready.wait()
+                    assert ready.is_set() is False
+                    assert _sends(repo) == 1
+                    assert (
+                        worktree_registry.read_cancel_marker(
+                            repo / ".git", feature_id
+                        )
+                        is None
+                    )
+                    assert process.poll() is None
+                    await anyio.to_thread.run_sync(_write_fifo, release)
+                    with anyio.fail_after(5):
+                        await ready.wait()
+                finished = outcome["value"]
+                assert finished.is_error is False
+                assert finished.structured_content["feature"]["status"] == "interrupted"
+                status = await session.call_tool(
+                    "status", {"feature_id": feature_id}
+                )
+                assert status.is_error is False
+                assert status.structured_content["reason"] == "review_pending"
+                assert _route_ids(repo) == (feature_id,)
+                assert _sends(repo) == 1
+
+    try:
+        anyio.run(scenario)
+    finally:
+        _write_fifo(release)
+
+
+def test_input_eof_while_active_exits_cleanly_without_cancel(tmp_path: Path):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+    grants = frozenset({"read", "start_review"})
+    params, entered, release = _child_env(repo, config, grants, mode="start")
+
+    async def scenario():
+        async with _socket_child(params) as (
+            (read_stream, write_stream),
+            parent_in,
+            parent_out,
+            process,
+        ):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.discover()
+                entered_event = anyio.Event()
+
+                async def call_start():
+                    with suppress(Exception):
+                        await session.call_tool(
+                            "start",
+                            {
+                                "description": "edit a",
+                                "mode": "review",
+                                "idempotency_key": KEY,
+                            },
+                        )
+
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(_wait_entered, entered, entered_event)
+                    tg.start_soon(call_start)
+                    with anyio.fail_after(5):
+                        await entered_event.wait()
+                    feature_id = _route_ids(repo)[0]
+                    assert _sends(repo) == 1
+                    parent_in.close()
+                    await anyio.to_thread.run_sync(_write_fifo, release)
+                    with anyio.fail_after(10):
+                        while process.poll() is None:
+                            await anyio.sleep(0.05)
+                    tg.cancel_scope.cancel()
+            assert process.returncode == 0
+            assert parent_out.fileno() != -1
+            assert _route_ids(repo) == (feature_id,)
+            assert _sends(repo) == 1
+            assert (
+                worktree_registry.read_cancel_marker(repo / ".git", feature_id)
+                is None
+            )
+
+    try:
+        anyio.run(scenario)
+    finally:
+        _write_fifo(release)
+
+
+def test_broken_output_does_not_admit_a_distinct_start(tmp_path: Path):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+    grants = frozenset({"read", "start_review"})
+    params, entered, release = _child_env(repo, config, grants, mode="start")
+
+    async def scenario():
+        async with _socket_child(params) as (
+            (read_stream, write_stream),
+            parent_in,
+            parent_out,
+            process,
+        ):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.discover()
+                entered_event = anyio.Event()
+
+                async def call_start():
+                    with suppress(Exception):
+                        await session.call_tool(
+                            "start",
+                            {
+                                "description": "edit a",
+                                "mode": "review",
+                                "idempotency_key": KEY,
+                            },
+                        )
+
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(_wait_entered, entered, entered_event)
+                    tg.start_soon(call_start)
+                    with anyio.fail_after(5):
+                        await entered_event.wait()
+                    feature_id = _route_ids(repo)[0]
+                    assert _sends(repo) == 1
+                    parent_out.close()
+                    assert _raw_send(
+                        parent_in,
+                        {"jsonrpc": "2.0", "id": 51, "method": "ping"},
+                    )
+                    await anyio.sleep(0.2)
+                    _raw_send(
+                        parent_in,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 52,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "start",
+                                "arguments": {
+                                    "description": "other",
+                                    "mode": "review",
+                                    "idempotency_key": "j" * 16,
+                                },
+                            },
+                        },
+                    )
+                    await anyio.to_thread.run_sync(_write_fifo, release)
+                    with anyio.fail_after(10):
+                        while process.poll() is None:
+                            await anyio.sleep(0.05)
+                    tg.cancel_scope.cancel()
+            assert _route_ids(repo) == (feature_id,)
+            assert _sends(repo) == 1
+            assert (
+                worktree_registry.read_cancel_marker(repo / ".git", feature_id)
+                is None
+            )
+
+    try:
+        anyio.run(scenario)
+    finally:
+        _write_fifo(release)
+
+
+def test_hard_kill_and_keyed_reconnect_do_not_dispatch(tmp_path: Path):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+    grants = frozenset({"read", "start_review"})
+    params, entered, release = _child_env(repo, config, grants, mode="start")
+    feature_id = ""
+
+    async def first_connection():
+        nonlocal feature_id
+        async with _socket_child(params) as (
+            (read_stream, write_stream),
+            _parent_in,
+            _parent_out,
+            process,
+        ):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.discover()
+                entered_event = anyio.Event()
+
+                async def call_start():
+                    with suppress(Exception):
+                        await session.call_tool(
+                            "start",
+                            {
+                                "description": "edit a",
+                                "mode": "review",
+                                "idempotency_key": KEY,
+                            },
+                        )
+
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(_wait_entered, entered, entered_event)
+                    tg.start_soon(call_start)
+                    with anyio.fail_after(5):
+                        await entered_event.wait()
+                    feature_id = _route_ids(repo)[0]
+                    assert _sends(repo) == 1
+                    process.kill()
+                    process.wait()
+                    tg.cancel_scope.cancel()
+
+    try:
+        anyio.run(first_connection)
+    finally:
+        _write_fifo(release)
+
+    assert _route_ids(repo) == (feature_id,)
+    assert _managed_worktrees(repo) == [feature_id]
+    assert _sends(repo) == 1
+    checkpoint = _checkpoint_path(repo, feature_id)
+    assert checkpoint.exists()
+    before = checkpoint.read_bytes()
+    porcelain = _worktree_porcelain(repo)
+    assert (
+        str(FeatureSession(source_cwd=repo)._manager.lookup(feature_id).worktree_root)
+        in porcelain
+    )
+    assert (
+        worktree_registry.read_cancel_marker(repo / ".git", feature_id) is None
+    )
+
+    reconnect_params, _entered, _release = _child_env(
+        repo, config, grants, mode="nosend"
+    )
+
+    async def reconnect():
+        async with _socket_child(reconnect_params) as (
+            (read_stream, write_stream),
+            _parent_in,
+            _parent_out,
+            _process,
+        ):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.discover()
+                replay = await session.call_tool(
+                    "start",
+                    {
+                        "description": "edit a",
+                        "mode": "review",
+                        "idempotency_key": KEY,
+                    },
+                )
+                assert replay.is_error is False
+                assert replay.structured_content["disposition"] == "duplicate"
+                assert (
+                    replay.structured_content["feature"]["feature_id"]
+                    == feature_id
+                )
+                conflict = await session.call_tool(
+                    "start",
+                    {
+                        "description": "edit b",
+                        "mode": "review",
+                        "idempotency_key": KEY,
+                    },
+                )
+                assert conflict.is_error is True
+                assert (
+                    conflict.structured_content["code"]
+                    == "idempotency_conflict"
+                )
+
+    anyio.run(reconnect)
+    assert _route_ids(repo) == (feature_id,)
+    assert _managed_worktrees(repo) == [feature_id]
+    assert _sends(repo) == 1
+    assert checkpoint.read_bytes() == before
+    assert (
+        worktree_registry.read_cancel_marker(repo / ".git", feature_id) is None
+    )
 
 
 def test_child_stdout_cannot_enter_the_wire(tmp_path: Path):
