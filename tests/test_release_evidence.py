@@ -532,6 +532,7 @@ def _release_fixture(tmp_path, monkeypatch, *, live: str = "optional"):
         json.dumps(
             {
                 "schema": "lw-blind-receipt-v1",
+                "oracle_commitment": "sha256:" + "e" * 64,
                 "envelope": envelope(
                     "blind",
                     {
@@ -1233,6 +1234,85 @@ def test_receipt_role_coverage_and_missing_output(tmp_path, monkeypatch):
     decision, code = _decide(fixture, tmp_path)
     assert decision["gates"]["offline"]["status"] == "invalid"
     assert re.REASON_OUTPUT_MISSING in decision["unresolved_issues"]
+
+
+def test_decide_rejects_substituted_frozen_inputs(tmp_path, monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    fixture = _release_fixture(tmp_path, monkeypatch)
+    dataset = Path(fixture["prereg"]).parent / "dataset.json"
+    dataset.write_text('{"case": ["substituted"]}', encoding="utf-8")
+    decision, code = _decide(fixture, tmp_path)
+    assert code == 1
+    assert decision["verdict"] == "Not ready"
+    assert re.REASON_PREREGISTRATION_INVALID in decision["unresolved_issues"]
+
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    second = tmp_path / "second"
+    second.mkdir()
+    fixture = _release_fixture(second, monkeypatch)
+    config = Path(fixture["prereg"]).parent / "config.yaml"
+    config.write_text("substituted-config", encoding="utf-8")
+    decision, code = _decide(fixture, second)
+    assert code == 1
+    assert re.REASON_PREREGISTRATION_INVALID in decision["unresolved_issues"]
+
+
+def test_decide_rejects_swapped_wheel(tmp_path, monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    fixture = _release_fixture(tmp_path, monkeypatch)
+    wheel = fixture["out"] / fixture["binding"]["wheel_relative"]
+    wheel.write_bytes(b"swapped-wheel-bytes")
+    decision, code = _decide(fixture, tmp_path)
+    assert code == 1
+    assert decision["verdict"] == "Not ready"
+    assert decision["gates"]["binding"]["status"] == "fail"
+    assert re.REASON_BINDING_MISMATCH in decision["unresolved_issues"]
+
+
+def test_release_cli_help_forms():
+    for command in (
+        "build",
+        "bind-artifact",
+        "verify-binding",
+        "freeze-run",
+        "offline",
+        "live",
+        "decide",
+    ):
+        with pytest.raises(SystemExit) as excinfo:
+            re.main([command, "--help"])
+        assert excinfo.value.code == 0
+
+
+def test_invalid_decisions_repeat_identically(tmp_path):
+    repo = _init_repo(tmp_path)
+    commit = _full_oid(repo)
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"live": "optional"}), encoding="utf-8")
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    results = []
+    for index in range(2):
+        out = tmp_path / f"decisions-{index}"
+        out.mkdir()
+        decision, code = re.decide_release(
+            repo=repo,
+            commit=commit,
+            evidence_root=evidence,
+            policy_path=policy,
+            output=out,
+            manifest_path=None,
+            expected_run_id=None,
+        )
+        results.append(
+            (
+                code,
+                decision["verdict"],
+                {name: gate["status"] for name, gate in decision["gates"].items()},
+                tuple(decision["unresolved_issues"]),
+            )
+        )
+    assert results[0] == results[1]
 
 
 def test_decide_missing_evidence_reports_holdout_missing(tmp_path):

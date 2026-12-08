@@ -381,7 +381,7 @@ def _scheduled_fixture(tmp_path):
         "from pathlib import Path\n"
         "out = Path(sys.argv[2])\n"
         "out.write_text(json.dumps({'status': 'ok', 'delivered_units': ["
-        "{'path': 'a.py', 'start_line': 1, 'end_line': 2, 'text': 'def anchor():\\n    return 1\\n'}"
+        "{'path': 'a.py', 'start_line': 1, 'end_line': 2, 'text': 'def anchor():\\n    return 1'}"
         "]}))\n",
         encoding="utf-8",
     )
@@ -417,16 +417,69 @@ def _scheduled_fixture(tmp_path):
     return spec_path, suite_path, config_path, schedule_path
 
 
+def _namespace_observations(tmp_path):
+    observations = {}
+    for arm in ("v1", "v2"):
+        path = tmp_path / f"ns-{arm}.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "role": f"capture:{arm}",
+                    "launcher_digest": "sha256:" + "a" * 64,
+                    "parent_namespace": "net:[1]",
+                    "child_namespace": "net:[2]",
+                    "external_interfaces": [],
+                    "external_routes": [],
+                    "parent_listener_reachable": False,
+                    "cache_ownership_compatible": True,
+                    "private_scratch": True,
+                    "credentials_present": False,
+                    "workload_exit": 0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        observations[f"capture:{arm}"] = path
+    return observations
+
+
 def test_scheduled_capture_and_seal(tmp_path):
     spec, suite, config, schedule = _scheduled_fixture(tmp_path)
     cases = tmp_path / "cases"
+    observations = _namespace_observations(tmp_path)
     with pytest.raises(ValueError, match="worker_stub_not_release_capable"):
-        capture.run_scheduled_capture(spec, suite, config, schedule, cases, python=shutil.which("python3"))
+        capture.run_scheduled_capture(
+            spec,
+            suite,
+            config,
+            schedule,
+            cases,
+            python=shutil.which("python3"),
+            namespace_observations=observations,
+        )
+    with pytest.raises(ValueError, match="namespace_observation_missing"):
+        capture.run_scheduled_capture(
+            spec,
+            suite,
+            config,
+            schedule,
+            cases,
+            python=shutil.which("python3"),
+            allow_stub=True,
+        )
     payload = capture.run_scheduled_capture(
-        spec, suite, config, schedule, cases, python=shutil.which("python3"), allow_stub=True
+        spec,
+        suite,
+        config,
+        schedule,
+        cases,
+        python=shutil.which("python3"),
+        allow_stub=True,
+        namespace_observations=observations,
     )
     assert len(payload["records"]) == 6
     assert payload["release_capable"] is False
+    assert payload["records"][0]["observation_digest"].startswith("sha256:")
     index_path = tmp_path / "capture-index.json"
     seal_path = tmp_path / "capture-seal.json"
     index = capture.seal_capture_index(
@@ -571,6 +624,9 @@ def _write_scheduled_captures(tmp_path, suite, schedule):
                     "spans": spans,
                     "context_bytes": 30,
                     "estimated_input_tokens": 30,
+                    "scope_paths": [f"{repo}/a.py", f"{repo}/b.py"],
+                    "namespace_role": f"capture:{slot_item['arm']}",
+                    "observation_digest": "sha256:" + "3" * 64,
                 }
             )
         path = cases / f"{case_id}.json"
@@ -762,6 +818,148 @@ def test_capture_index_seal_mismatch_rejected(tmp_path):
     )
     payload = json.loads(receipt.read_text(encoding="utf-8"))
     assert "holdout_invalid" in payload["envelope"]["reason_codes"]
+
+
+def test_scope_budget_correspondence_and_source_checks(tmp_path):
+    source_root = tmp_path / "src"
+    source_root.mkdir()
+    (source_root / "a.py").write_text("def anchor():\n    return 1\n", encoding="utf-8")
+    unit = {
+        "path": "a.py",
+        "start_line": 1,
+        "end_line": 2,
+        "text": "def anchor():\n    return 1",
+    }
+    assert capture.verify_source_spans(source_root, [unit]) == []
+    assert "fixture_changed" in capture.verify_source_spans(
+        source_root, [{**unit, "text": "def other():\n    return 2"}]
+    )
+    assert "source_interval_invalid" in capture.verify_source_spans(
+        source_root, [{**unit, "end_line": 99}]
+    )
+    assert capture.enforce_scope_and_budgets(
+        delivered_units=[unit],
+        allowed_files=["a.py"],
+        context_bytes=10,
+        input_tokens=10,
+        max_context_bytes=10,
+        max_input_tokens=10,
+    ) == []
+    assert "scope_or_budget_violation" in capture.enforce_scope_and_budgets(
+        delivered_units=[unit],
+        allowed_files=["b.py"],
+        context_bytes=11,
+        input_tokens=11,
+        max_context_bytes=10,
+        max_input_tokens=10,
+    )
+    messages = [{"role": "user", "content": "context:\ndef anchor():\n    return 1\nend"}]
+    assert capture.verify_message_correspondence(messages, [unit]) == []
+    assert "message_projection_mismatch" in capture.verify_message_correspondence(
+        messages, [{**unit, "text": "missing body"}]
+    )
+    assert "message_projection_missing" in capture.verify_message_correspondence(
+        [], [unit]
+    )
+    assert capture.validate_isolation_observation(
+        json.loads((_namespace_observations(tmp_path)["capture:v1"]).read_text(encoding="utf-8")),
+        expected_role="capture:v1",
+    ) == []
+    observation = json.loads(
+        (_namespace_observations(tmp_path)["capture:v1"]).read_text(encoding="utf-8")
+    )
+    observation["parent_listener_reachable"] = True
+    assert "namespace_parent_listener_reachable" in capture.validate_isolation_observation(
+        observation, expected_role="capture:v1"
+    )
+
+
+def test_oracle_commitment_binds_nonce_and_labels():
+    labels = {"cases": [{"id": "c1", "relevant_files": ["a.py"]}]}
+    first = score.commit_oracle(labels, "nonce-1")
+    assert first == score.commit_oracle(labels, "nonce-1")
+    assert first != score.commit_oracle(labels, "nonce-2")
+    assert first != score.commit_oracle({"cases": []}, "nonce-1")
+
+
+def test_symbol_header_coverage_requires_the_full_interval():
+    source = "def helper(\n    value: int,\n) -> int:\n    return value\n"
+    capture_payload = {
+        "case_id": "sym-full",
+        "records": [
+            {
+                "arm": "v1",
+                "status": "ok",
+                "spans": [
+                    {
+                        "path": "a.py",
+                        "start_line": 1,
+                        "end_line": 4,
+                        "text_digest": capture.sha256_bytes(source.encode("utf-8")),
+                        "byte_len": len(source),
+                    }
+                ],
+                "symbol_ids": [["a.py", "helper", 1]],
+                "context_bytes": len(source),
+                "timing_ms": {"total": 3.0},
+            },
+            {
+                "arm": "v2",
+                "status": "ok",
+                "spans": [
+                    {
+                        "path": "a.py",
+                        "start_line": 1,
+                        "end_line": 4,
+                        "text_digest": capture.sha256_bytes(source.encode("utf-8")),
+                        "byte_len": len(source),
+                    }
+                ],
+                "symbol_ids": [["a.py", "helper", 1]],
+                "context_bytes": len(source),
+                "timing_ms": {"total": 4.0},
+            },
+        ],
+    }
+    labels = {
+        "relevant_files": ["a.py"],
+        "relevant_symbols": [
+            {"path": "a.py", "qualified_name": "helper", "start_line": 1, "end_line": 3}
+        ],
+        "required_dependencies": [{"path": "a.py", "start_line": 3, "end_line": 3}],
+        "edit_anchor": {"path": "a.py", "start_line": 1, "end_line": 1},
+    }
+    scored = score.score_pair(capture=capture_payload, labels=labels)
+    assert scored["ok"] is True, scored
+
+    # A partial header (line 2 only) must not count the symbol as covered.
+    partial = json.loads(json.dumps(capture_payload))
+    for record in partial["records"]:
+        record["spans"][0]["end_line"] = 2
+    scored_partial = score.score_pair(capture=partial, labels=labels)
+    assert "dependency_gate_failed" in scored_partial["reason_codes"]
+    assert scored_partial["arms"]["v2"]["symbol_recall_at_5"] == 0.0
+
+
+def test_blind_cli_help_forms():
+    for argv in (
+        ["--help"],
+        ["validate-suite", "--help"],
+        ["score", "--help"],
+        ["verify-signature", "--help"],
+        ["retire-corpus", "--help"],
+    ):
+        with pytest.raises(SystemExit) as excinfo:
+            score.main(argv)
+        assert excinfo.value.code == 0
+    for argv in (
+        ["--help"],
+        ["--worker", "--help"],
+        ["--seal-index", "--help"],
+    ):
+        with pytest.raises(SystemExit) as excinfo:
+            capture.main(argv)
+        assert excinfo.value.code == 0
 
 
 def test_retire_corpus_create_once(tmp_path):

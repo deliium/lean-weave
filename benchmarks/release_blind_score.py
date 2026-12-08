@@ -125,6 +125,16 @@ def validate_suite(
             lambda symbol: _symbol_key(symbol) if isinstance(symbol, Mapping) or isinstance(symbol, Sequence) and not isinstance(symbol, str) else str(symbol),
         ):
             errors.append("duplicate_symbol_id")
+        for symbol in symbols:
+            if isinstance(symbol, Mapping):
+                if not _interval_ok(symbol) or not (
+                    symbol.get("qualified_name") or symbol.get("name")
+                ):
+                    errors.append("symbol_interval_invalid")
+                    break
+            elif not (isinstance(symbol, Sequence) and len(symbol) >= 3):
+                errors.append("symbol_interval_invalid")
+                break
         if not _unique_keys(deps, lambda dep: json.dumps(dep, sort_keys=True)):
             errors.append("duplicate_dependency")
         for dep in deps:
@@ -542,6 +552,12 @@ def _repeat_signature(record: Mapping[str, Any]) -> str:
     )
 
 
+def commit_oracle(labels: Mapping[str, Any], nonce: str) -> str:
+    """Bind private labels to a preregistered nonce without publishing labels."""
+
+    return canonical_digest({"nonce": nonce, "labels": labels})
+
+
 def validate_capture_index(
     index: Mapping[str, Any],
     *,
@@ -601,6 +617,33 @@ def validate_capture_index(
         }
         if observed != _slot_set(str(slot.get("start_arm"))):
             errors.append("pair_incomplete")
+        suite_case = next(
+            (
+                item
+                for item in suite.get("cases") or []
+                if str(item.get("id")) == str(slot.get("case_id"))
+            ),
+            {},
+        )
+        allowed = {str(item) for item in (suite_case.get("allowed_readable") or [])}
+        max_bytes = suite_case.get("max_context_bytes")
+        max_tokens = suite_case.get("max_input_tokens")
+        for record in records:
+            if not isinstance(record, Mapping):
+                continue
+            if not record.get("observation_digest") or not record.get("namespace_role"):
+                errors.append("namespace_observation_missing")
+            scope = {str(item) for item in (record.get("scope_paths") or [])}
+            if allowed and not scope <= allowed:
+                errors.append("scope_or_budget_violation")
+            if max_bytes is not None and int(record.get("context_bytes") or 0) > int(max_bytes):
+                errors.append("scope_or_budget_violation")
+            if (
+                max_tokens is not None
+                and isinstance(record.get("estimated_input_tokens"), int)
+                and int(record["estimated_input_tokens"]) > int(max_tokens)
+            ):
+                errors.append("scope_or_budget_violation")
         for arm in ("v1", "v2"):
             signatures = {
                 _repeat_signature(item)
@@ -789,6 +832,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     score_cmd.add_argument("--score-output", default=None)
     score_cmd.add_argument("--evidence-root", default=None)
     score_cmd.add_argument("--config-digest", default=None)
+    score_cmd.add_argument("--oracle-nonce", default=None)
+    score_cmd.add_argument("--expected-oracle-commitment", default=None)
 
     verify_sig = sub.add_parser("verify-signature")
     verify_sig.add_argument("--openssl", default="openssl")
@@ -848,6 +893,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         index = _load_json(capture_path)
         errors = validate_suite(suite, labels)
         errors.extend(_validate_schedule_shape(schedule, suite))
+        oracle_commitment = None
+        if args.oracle_nonce:
+            oracle_commitment = commit_oracle(labels, str(args.oracle_nonce))
+            if (
+                args.expected_oracle_commitment
+                and oracle_commitment != args.expected_oracle_commitment
+            ):
+                errors.append("holdout_invalid")
+        elif args.expected_oracle_commitment:
+            errors.append("holdout_invalid")
         index_errors, captures = validate_capture_index(
             index,
             suite_path=suite_path,
@@ -909,6 +964,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             output_hashes=hashes,
             output_paths=paths,
         )
+        receipt["oracle_commitment"] = oracle_commitment
         receipt["latency"] = (scored.get("arms") or {}).get("v2", {}).get("latency") or {}
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(canonical_bytes(receipt))

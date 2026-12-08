@@ -225,6 +225,124 @@ def _materialize_fixture(source: Path, destination: Path, files: Sequence[str]) 
     return destination
 
 
+def validate_isolation_observation(
+    observation: Mapping[str, Any], *, expected_role: str
+) -> list[str]:
+    """Local copy of the workload isolation contract for capture slots."""
+
+    errors: list[str] = []
+    if observation.get("role") != expected_role:
+        errors.append("namespace_role_mismatch")
+    if not isinstance(observation.get("launcher_digest"), str):
+        errors.append("namespace_launcher_mismatch")
+    parent = observation.get("parent_namespace")
+    child = observation.get("child_namespace")
+    if not isinstance(parent, str) or not isinstance(child, str) or parent == child:
+        errors.append("namespace_unchanged")
+    if observation.get("external_interfaces"):
+        errors.append("namespace_external_interface")
+    if observation.get("external_routes"):
+        errors.append("namespace_external_route")
+    if observation.get("parent_listener_reachable") is not False:
+        errors.append("namespace_parent_listener_reachable")
+    if observation.get("cache_ownership_compatible") is not True:
+        errors.append("namespace_ownership_incompatible")
+    if observation.get("private_scratch") is not True:
+        errors.append("namespace_scratch_unsafe")
+    if observation.get("credentials_present"):
+        errors.append("namespace_credentials_present")
+    if observation.get("workload_exit") != 0:
+        errors.append("namespace_workload_failed")
+    return errors
+
+
+def _message_text(messages: Sequence[Mapping[str, Any]]) -> str:
+    parts: list[str] = []
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for item in content:
+                if isinstance(item, Mapping) and isinstance(item.get("text"), str):
+                    parts.append(str(item["text"]))
+    return "\n".join(parts)
+
+
+def verify_message_correspondence(
+    messages: Sequence[Mapping[str, Any]],
+    delivered_units: Sequence[Mapping[str, Any]],
+) -> list[str]:
+    """Every delivered unit must be present in the rendered message envelope."""
+
+    rendered = _message_text(messages)
+    if not rendered:
+        return ["message_projection_missing"]
+    errors: list[str] = []
+    for unit in delivered_units:
+        text = str(unit.get("text") or "")
+        if not text:
+            errors.append("message_projection_missing")
+            continue
+        if text not in rendered:
+            escaped = json.dumps(text, ensure_ascii=True)[1:-1]
+            if escaped not in rendered:
+                errors.append("message_projection_mismatch")
+    return errors
+
+
+def verify_source_spans(
+    source_root: Path, delivered_units: Sequence[Mapping[str, Any]]
+) -> list[str]:
+    """Verify each delivered interval against pinned source bytes."""
+
+    errors: list[str] = []
+    for unit in delivered_units:
+        path = source_root / str(unit.get("path"))
+        if path.is_symlink() or not path.is_file():
+            errors.append("fixture_changed")
+            continue
+        lines = path.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        if lines and lines[-1] == "":
+            lines.pop()
+        start = int(unit.get("start_line", 0))
+        end = int(unit.get("end_line", 0))
+        if start < 1 or end < start or end > len(lines):
+            errors.append("source_interval_invalid")
+            continue
+        expected = "\n".join(lines[start - 1 : end])
+        if expected != str(unit.get("text") or ""):
+            errors.append("fixture_changed")
+    return errors
+
+
+def enforce_scope_and_budgets(
+    *,
+    delivered_units: Sequence[Mapping[str, Any]],
+    allowed_files: Sequence[str],
+    context_bytes: int,
+    input_tokens: int | None,
+    max_context_bytes: int | None,
+    max_input_tokens: int | None,
+) -> list[str]:
+    errors: list[str] = []
+    allowed = set(allowed_files)
+    if allowed:
+        for unit in delivered_units:
+            if str(unit.get("path")) not in allowed:
+                errors.append("scope_or_budget_violation")
+                break
+    if max_context_bytes is not None and context_bytes > int(max_context_bytes):
+        errors.append("scope_or_budget_violation")
+    if (
+        max_input_tokens is not None
+        and input_tokens is not None
+        and int(input_tokens) > int(max_input_tokens)
+    ):
+        errors.append("scope_or_budget_violation")
+    return errors
+
+
 def assert_no_oracle(payload: Mapping[str, Any]) -> None:
     forbidden = {
         "oracle",
@@ -587,6 +705,7 @@ def run_scheduled_capture(
     *,
     python: str | None = None,
     allow_stub: bool = False,
+    namespace_observations: Mapping[str, Path] | None = None,
 ) -> dict[str, Any]:
     """Capture one scheduled case as three paired repeats under one schedule."""
 
@@ -620,11 +739,27 @@ def run_scheduled_capture(
         raise ValueError("worker_stub_not_release_capable")
     fixture_root = Path(str(spec["fixture_root"])).resolve()
     relative_files = [str(item) for item in (spec.get("fixture_files") or [])]
+    allowed_files = [
+        str(item) for item in (suite_case.get("allowed_readable") or relative_files)
+    ]
+    max_context_bytes = suite_case.get("max_context_bytes")
+    max_input_tokens = suite_case.get("max_input_tokens")
+    observations = dict(namespace_observations or {})
     interpreter = python or sys.executable
     config_bytes = config_path.read_bytes()
     config_digest = sha256_bytes(config_bytes)
     records: list[dict[str, Any]] = []
     for slot in expected_slots(str(entry["start_arm"])):
+        role = f"capture:{slot['arm']}"
+        observation_path = observations.get(role)
+        if observation_path is None:
+            raise ValueError("namespace_observation_missing")
+        observation = _load_json(Path(observation_path))
+        observation_errors = validate_isolation_observation(
+            observation, expected_role=role
+        )
+        if observation_errors:
+            raise ValueError(observation_errors[0])
         scratch = Path(tempfile.mkdtemp(prefix="lw-blind-slot-"))
         try:
             materialized = _materialize_fixture(
@@ -646,7 +781,32 @@ def run_scheduled_capture(
                 request=str(spec["request"]),
                 edit_target=str(spec["edit_target"]),
             )
+            units = [
+                dict(item) for item in (worker.get("delivered_units") or [])
+            ]
             messages = worker.get("messages")
+            message_list = messages if isinstance(messages, list) else None
+            span_errors = verify_source_spans(materialized, units)
+            if message_list is not None:
+                span_errors.extend(
+                    verify_message_correspondence(message_list, units)
+                )
+            context_bytes = sum(
+                len(str(item.get("text") or "").encode("utf-8")) for item in units
+            )
+            estimated_tokens = worker.get("estimated_input_tokens")
+            span_errors.extend(
+                enforce_scope_and_budgets(
+                    delivered_units=units,
+                    allowed_files=allowed_files,
+                    context_bytes=context_bytes,
+                    input_tokens=estimated_tokens,
+                    max_context_bytes=max_context_bytes,
+                    max_input_tokens=max_input_tokens,
+                )
+            )
+            if span_errors:
+                raise ValueError(span_errors[0])
             record = capture_arm(
                 case_id=case_id,
                 arm=slot["arm"],
@@ -654,16 +814,21 @@ def run_scheduled_capture(
                 edit_target=str(spec["edit_target"]),
                 fixture_root=materialized,
                 fixture_digest=fixture_inventory_digest(materialized, relative_files),
-                delivered_units=worker.get("delivered_units") or [],
+                delivered_units=units,
                 status=str(worker.get("status") or "ok"),
-                estimated_input_tokens=worker.get("estimated_input_tokens"),
+                estimated_input_tokens=estimated_tokens,
                 setup_ms=float(worker.get("setup_ms") or 0.0),
                 materialize_ms=float(worker.get("materialize_ms") or 0.0),
-                messages=messages if isinstance(messages, list) else None,
+                messages=message_list,
                 repeat=slot["repeat"],
                 ordinal=slot["ordinal"],
                 config_digest=config_digest,
             )
+            record["scope_paths"] = sorted(
+                {str(item.get("path")) for item in units}
+            )
+            record["namespace_role"] = role
+            record["observation_digest"] = sha256_file(Path(observation_path))
             records.append(record)
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
@@ -847,6 +1012,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--capture-seal", default=None)
     parser.add_argument("--run-id", default=None)
     parser.add_argument("--artifact-id", default=None)
+    parser.add_argument("--namespace-observation", action="append", default=[])
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
         if args.worker:
@@ -888,6 +1054,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not args.python:
                 raise ValueError("python_required_for_installed_mode")
             if args.suite and args.config and args.schedule and args.cases_root:
+                observations: dict[str, Path] = {}
+                for spec_value in args.namespace_observation or []:
+                    role, _, raw_path = str(spec_value).partition("=")
+                    if not role or not raw_path:
+                        raise ValueError("namespace_observation_invalid")
+                    observations[role] = Path(raw_path).resolve()
                 run_scheduled_capture(
                     Path(args.spec).resolve(),
                     Path(args.suite).resolve(),
@@ -895,6 +1067,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     Path(args.schedule).resolve(),
                     Path(args.cases_root).resolve(),
                     python=str(args.python),
+                    namespace_observations=observations,
                 )
             else:
                 run_installed_capture(

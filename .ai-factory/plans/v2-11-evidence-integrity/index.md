@@ -198,14 +198,14 @@ Authority: The Original Request, `.ai-factory/RULES.md` and accepted ADRs govern
 - [x] Task 5: Revalidate receipts and outputs at decision time ([details](phase-02-artifact-and-receipts.md#task-5-revalidate-receipts-and-outputs-at-decision-time)) (depends on 2, 3, 4)
 
 ### Phase 3: Blind evaluation tooling completeness
-- [ ] Task 6: Capture the three paired repeats ([details](phase-03-blind-evaluation.md#task-6-capture-the-three-paired-repeats)) (depends on 2–4)
-- [ ] Task 7: Validate the corpus and score verified deliveries ([details](phase-03-blind-evaluation.md#task-7-validate-the-corpus-and-score-verified-deliveries)) (depends on 5, 6)
+- [x] Task 6: Capture the three paired repeats ([details](phase-03-blind-evaluation.md#task-6-capture-the-three-paired-repeats)) (depends on 2–4)
+- [x] Task 7: Validate the corpus and score verified deliveries ([details](phase-03-blind-evaluation.md#task-7-validate-the-corpus-and-score-verified-deliveries)) (depends on 5, 6)
 
 ### Phase 4: Adversarial regression checks
-- [ ] Task 8: Prove deterministic rejection of invalid evidence ([details](phase-04-adversarial-checks.md#task-8-prove-deterministic-rejection-of-invalid-evidence)) (depends on 2–7)
+- [x] Task 8: Prove deterministic rejection of invalid evidence ([details](phase-04-adversarial-checks.md#task-8-prove-deterministic-rejection-of-invalid-evidence)) (depends on 2–7)
 
 ### Phase 5: Operator readiness
-- [ ] Task 9: Document and rehearse the existing operator sequence ([details](phase-05-operator-readiness.md#task-9-document-and-rehearse-the-existing-operator-sequence)) (depends on 8)
+- [x] Task 9: Document and rehearse the existing operator sequence ([details](phase-05-operator-readiness.md#task-9-document-and-rehearse-the-existing-operator-sequence)) (depends on 8)
 
 ## Commit Plan
 

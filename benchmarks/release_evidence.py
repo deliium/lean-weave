@@ -2882,6 +2882,24 @@ def decide_release(
         if synthetic:
             gates["blind"] = _gate(status="invalid", detail="synthetic_not_eligible")
             issues.append("synthetic_not_eligible")
+        elif (
+            next(
+                (
+                    item.get("oracle_commitment")
+                    for item in context.get("stages") or []
+                    if item.get("id") == "blind"
+                ),
+                None,
+            )
+            and (validated.get("receipt") or {}).get("oracle_commitment")
+            != next(
+                item.get("oracle_commitment")
+                for item in context.get("stages") or []
+                if item.get("id") == "blind"
+            )
+        ):
+            gates["blind"] = _gate(status="invalid", detail=REASON_HOLDOUT_INVALID)
+            issues.append(REASON_HOLDOUT_INVALID)
         elif not validated["ok"]:
             gates["blind"] = _gate(status="invalid", detail=",".join(validated["errors"]))
             issues.extend(validated["errors"])
