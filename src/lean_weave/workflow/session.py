@@ -267,7 +267,12 @@ class FeatureSession:
             if strict_guard is not None:
                 strict_guard(envelope.state, envelope.control)
             if envelope.state.stage in {Stage.DONE, Stage.FAILED}:
-                if read_cancel_marker(common, safe) is not None:
+                if (
+                    read_cancel_marker_scoped(
+                        common, safe, expected_worktree_root=worktree
+                    )
+                    is not None
+                ):
                     clear_cancel_marker(common, safe)
                 return self._view_from_state(
                     safe,
@@ -275,7 +280,12 @@ class FeatureSession:
                     project_result(envelope.state, envelope.control),
                     config_path=config_path,
                 )
-            if read_cancel_marker(common, safe) is not None:
+            if (
+                read_cancel_marker_scoped(
+                    common, safe, expected_worktree_root=worktree
+                )
+                is not None
+            ):
                 # A durable cancel wins over a new dispatch when the owner is idle.
                 return self._finalize_cancelled_locked(current)
             if config_path is None:
@@ -311,7 +321,14 @@ class FeatureSession:
             owned = self._attach_owned_provider(context, journal)
             try:
                 def cancel_check() -> bool:
-                    return read_cancel_marker(common, safe) is not None
+                    return (
+                        read_cancel_marker_scoped(
+                            common,
+                            safe,
+                            expected_worktree_root=worktree,
+                        )
+                        is not None
+                    )
 
                 orchestrator = create_orchestrator(
                     context,

@@ -88,6 +88,14 @@ MAX_DRIVE_STEPS = 64
 MAX_REASON_CHARS = 64
 
 
+class _CancelProbeError(RuntimeError):
+    """A cancel marker could not be proven absent or valid.
+
+    Unreadable or wrong-worktree marker evidence must stop execution at the next
+    guarded boundary for inspection instead of being treated as "not cancelled".
+    """
+
+
 def _reason(code: str, fallback: str) -> str:
     safe = "".join(char for char in str(code) if 32 <= ord(char) < 127)
     return (safe or fallback)[:MAX_REASON_CHARS]
@@ -316,7 +324,11 @@ class MinimalWorkflowOrchestrator:
                 return state
             if self._control is not None and self._control.pending_effect is not None:
                 return self._interrupt("unresolved_effect")
-            if self._cancel_requested():
+            try:
+                cancel_requested = self._cancel_requested()
+            except _CancelProbeError:
+                return self._interrupt("cancel_requires_inspection")
+            if cancel_requested:
                 log.info(
                     "[Orchestrator.cancel] feature=%s stage=%s outcome=terminal",
                     state.feature_id,
@@ -1120,9 +1132,9 @@ class MinimalWorkflowOrchestrator:
             return False
         try:
             return bool(self._cancel_check())
-        except Exception:  # noqa: BLE001 - fail closed on cancel probe errors
+        except Exception as exc:  # noqa: BLE001 - fail closed on cancel probe errors
             log.warning("[Orchestrator.cancel] outcome=cancel_check_failed")
-            return False
+            raise _CancelProbeError("cancel_check_failed") from exc
 
     # ------------------------------------------------------------------
     # Lookup helpers
@@ -1199,7 +1211,11 @@ class MinimalWorkflowOrchestrator:
         if self._authority_digest is not None:
             if control.authority_digest != self._authority_digest:
                 return "approval_conflict"
-        if self._cancel_requested():
+        try:
+            cancel_requested = self._cancel_requested()
+        except _CancelProbeError:
+            return "inspection_required"
+        if cancel_requested:
             return "approval_conflict"
         return None
 
