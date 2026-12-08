@@ -256,6 +256,33 @@ def test_control_and_bidi_canaries_are_ascii_escaped():
     assert "plan_digest" not in displayed
 
 
+def test_stale_plan_binding_after_display_fails_closed(tmp_path: Path):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+    feature_id = _review_feature(repo, config)
+    pid, master = _spawn(_env(repo, config, feature_id))
+    try:
+        _read_until(master, b"to accept:")
+        record = FeatureSession(source_cwd=repo)._manager.lookup(feature_id)
+        store = JsonCheckpointStore(
+            Path(record.worktree_root), state_dir=record.state_dir
+        )
+        envelope = store.load_checkpoint(feature_id)
+        assert envelope.control.review_gate is not None
+        envelope.control.review_gate.plan_digest = "sha256:" + "0" * 64
+        store.save_checkpoint(envelope.state, envelope.control)
+
+        os.write(master, f"approve {feature_id}\n".encode())
+        _read_until(
+            master, b"APPROVAL_ERROR:service_approval_conflict"
+        )
+        status = _wait(pid)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 1
+        assert _accepted(repo, feature_id) is False
+    finally:
+        _kill(pid)
+
+
 def test_foreground_and_flush_helpers_fail_closed(monkeypatch):
     monkeypatch.setattr(os, "getpgrp", lambda: 10)
     monkeypatch.setattr(os, "tcgetpgrp", lambda fd: 11)

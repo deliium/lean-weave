@@ -61,15 +61,18 @@ def _strings(value):
             yield from _strings(item)
 
 
-def _coverage(requests):
+def _coverage(requests, spec):
     result = []
     for request in requests:
         delivered = list(_strings(request))
         result.append(
-            [
-                any('VERSION = "0.0.0"' in item for item in delivered),
-                any("def banner():" in item for item in delivered),
-            ]
+            {
+                path: {
+                    "path": any(path in item for item in delivered),
+                    "source": any(marker in item for item in delivered),
+                }
+                for path, marker in spec.items()
+            }
         )
     return result
 
@@ -87,6 +90,7 @@ def main_child() -> int:
     config = Path(os.environ["LW_PARITY_CONFIG"])
     case_id = os.environ["LW_PARITY_CASE"]
     kind = os.environ.get("LW_PARITY_SCRIPT", "success")
+    spec = json.loads(os.environ.get("LW_PARITY_COVERAGE", "{}"))
     manifest = load_manifest(case_id)
     shadow = ContentShadow.from_tree(origin)
     script = _script(kind, manifest, shadow)
@@ -119,7 +123,7 @@ def main_child() -> int:
                 "mode": mode,
                 "feature_id": started.feature_id,
                 "sends": transport.send_count,
-                "coverage": _coverage(transport.requests),
+                "coverage": _coverage(transport.requests, spec),
             }
         )
         return 0
@@ -149,7 +153,7 @@ def main_child() -> int:
                 {
                     "mode": mode,
                     "sends": transport.send_count,
-                    "coverage": _coverage(transport.requests),
+                    "coverage": _coverage(transport.requests, spec),
                 }
             )
         return code
@@ -179,7 +183,7 @@ def main_child() -> int:
                     "mode": mode,
                     "feature_id": feature_id,
                     "sends": transport.send_count,
-                    "coverage": _coverage(transport.requests),
+                    "coverage": _coverage(transport.requests, spec),
                 }
             )
         return code

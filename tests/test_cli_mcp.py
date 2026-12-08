@@ -98,6 +98,29 @@ def test_invalid_workspace_scope_is_rejected(tmp_path: Path):
 
 
 @pytest.mark.skipif(not HAS_SDK, reason="the MCP extra is not installed")
+def test_broken_extra_is_a_fixed_error(tmp_path: Path):
+    broken = tmp_path / "broken" / "mcp"
+    broken.mkdir(parents=True)
+    (broken / "__init__.py").write_text(
+        "raise ImportError('broken sdk')\n", encoding="utf-8"
+    )
+    repo = make_repo(tmp_path)
+    env = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "PYTHONPATH": str(tmp_path / "broken")}
+    if os.environ.get("PYTHONPATH"):
+        env["PYTHONPATH"] += os.pathsep + os.environ["PYTHONPATH"]
+    result = subprocess.run(
+        [*CLI, "mcp", "serve", "--workspace", str(repo)],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert result.returncode == 1
+    assert "could not be loaded" in result.stderr
+    assert "lean-weave[mcp]" not in result.stderr
+    assert result.stdout == ""
+
+
+@pytest.mark.skipif(not HAS_SDK, reason="the MCP extra is not installed")
 def test_real_repository_help_smoke(tmp_path: Path):
     repo = make_repo(tmp_path)
     result = _run("mcp", "serve", "--help")

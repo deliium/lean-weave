@@ -27,6 +27,15 @@ REPO_ROOT = Path(__file__).parents[3]
 CHILD = Path(__file__).with_name("_parity_child.py")
 CASE = "multi_file_feature"
 KEY = "k" * 16
+COVERAGE_SPECS = {
+    "multi_file_feature": {
+        "src/config.py": 'VERSION = "0.0.0"',
+        "src/app.py": "def banner():",
+    },
+    "verify_then_repair": {
+        "src/marker.py": "VALUE = 2",
+    },
+}
 
 
 def _config(case_id: str, root: Path, *, mode: str | None, dependencies: bool):
@@ -64,6 +73,9 @@ def _env(case, mode: str, script_kind: str, evidence: Path, feature_id: str = ""
             "LW_PARITY_SCRIPT": script_kind,
             "LW_PARITY_EVIDENCE": str(evidence),
             "LW_PARITY_FEATURE": feature_id,
+            "LW_PARITY_COVERAGE": json.dumps(
+                COVERAGE_SPECS.get(case.manifest.id, {}), sort_keys=True
+            ),
             "DEEPSEEK_API_KEY": "",
         }
     )
@@ -236,6 +248,10 @@ def _journal_evidence(origin: Path, feature_id: str) -> dict:
     return {
         "worktree": worktree,
         "stages": [attempt.stage for attempt in snapshot.attempts],
+        "segments": [
+            {"stage": attempt.stage, "task_id": attempt.task_id}
+            for attempt in snapshot.attempts
+        ],
         "prompt": sum(
             (attempt.counters.input_tokens or 0) for attempt in snapshot.attempts
         ),
@@ -253,6 +269,35 @@ def _journal_evidence(origin: Path, feature_id: str) -> dict:
     }
 
 
+def _attributed_sources(
+    task_plan, coverage_spec, segments, coverage
+):
+    """First implement send per task that carries both path and source.
+
+    The journal segments and transport sends are ordinal-aligned. A send with
+    only the path (metadata-only), or only the source under another path, does
+    not count. Earlier non-matching sends are ignored; later duplicates never
+    replace the first match.
+    """
+
+    selected = []
+    for task in task_plan:
+        task_id = str(task["id"])
+        for path in task.get("files", []):
+            if path not in coverage_spec:
+                continue
+            for index, (segment, cover) in enumerate(zip(segments, coverage)):
+                if segment.get("stage") != "implement":
+                    continue
+                if str(segment.get("task_id")) != task_id:
+                    continue
+                entry = cover.get(path, {})
+                if entry.get("path") and entry.get("source"):
+                    selected.append((task_id, path, index))
+                    break
+    return selected
+
+
 def _assert_matched_arm(direct, mcp, direct_case, mcp_case, feature_id):
     assert direct["sends"] == mcp["sends"]
     assert direct["coverage"] == mcp["coverage"]
@@ -265,7 +310,16 @@ def _assert_matched_arm(direct, mcp, direct_case, mcp_case, feature_id):
         assert evidence["charge"] is not None
     direct_evidence = _journal_evidence(direct_case.origin, direct["feature_id"])
     mcp_evidence = _journal_evidence(mcp_case.origin, feature_id)
-    for key in ("stages", "prompt", "completion", "reasoning", "charge", "estimated", "attempts"):
+    for key in (
+        "stages",
+        "segments",
+        "prompt",
+        "completion",
+        "reasoning",
+        "charge",
+        "estimated",
+        "attempts",
+    ):
         assert direct_evidence[key] == mcp_evidence[key], key
     return direct_evidence, mcp_evidence
 
@@ -310,10 +364,25 @@ def test_mcp_matches_direct_service_per_context_mode(
     assert "implement" in direct_evidence["stages"]
     assert "implement" in mcp_evidence["stages"]
 
-    # The installed multi-file arm must deliver both representative sources.
-    assert any(pair[0] for pair in direct["coverage"])
-    assert any(pair[1] for pair in direct["coverage"])
-    assert direct["coverage"] == mcp["coverage"]
+    spec = COVERAGE_SPECS[CASE]
+    direct_selected = _attributed_sources(
+        direct_case.manifest.task_plan,
+        spec,
+        direct_evidence["segments"],
+        direct["coverage"],
+    )
+    mcp_selected = _attributed_sources(
+        mcp_case.manifest.task_plan,
+        spec,
+        mcp_evidence["segments"],
+        mcp["coverage"],
+    )
+    assert direct_selected == mcp_selected
+    assert len(direct_selected) == 2
+    assert {(task_id, path) for task_id, path, _ in direct_selected} == {
+        ("1", "src/config.py"),
+        ("2", "src/app.py"),
+    }
 
     _assert_outputs(direct_case, direct_case.manifest, direct_evidence)
     _assert_outputs(mcp_case, mcp_case.manifest, mcp_evidence)
@@ -338,6 +407,22 @@ def test_mcp_matches_direct_verify_then_repair(tmp_path: Path):
     )
     assert "retry" in direct_evidence["stages"]
     assert "retry" in mcp_evidence["stages"]
+    spec = COVERAGE_SPECS["verify_then_repair"]
+    direct_selected = _attributed_sources(
+        direct_case.manifest.task_plan,
+        spec,
+        direct_evidence["segments"],
+        direct["coverage"],
+    )
+    mcp_selected = _attributed_sources(
+        mcp_case.manifest.task_plan,
+        spec,
+        mcp_evidence["segments"],
+        mcp["coverage"],
+    )
+    assert direct_selected == mcp_selected
+    assert len(direct_selected) == 1
+    assert direct_selected[0][:2] == ("1", "src/marker.py")
     for evidence in (direct_evidence, mcp_evidence):
         assert (evidence["worktree"] / "src/marker.py").read_text(
             encoding="utf-8"
@@ -363,6 +448,47 @@ def test_mcp_and_direct_interrupted_plan_are_partial(tmp_path: Path):
     assert direct_evidence["charge"] == mcp_evidence["charge"]
     assert "implement" not in direct_evidence["stages"]
     assert "implement" not in mcp_evidence["stages"]
+    spec = COVERAGE_SPECS[CASE]
+    assert (
+        _attributed_sources(
+            direct_case.manifest.task_plan,
+            spec,
+            direct_evidence["segments"],
+            direct["coverage"],
+        )
+        == []
+    )
+    assert (
+        _attributed_sources(
+            mcp_case.manifest.task_plan,
+            spec,
+            mcp_evidence["segments"],
+            serve["coverage"],
+        )
+        == []
+    )
+
+
+def test_attribution_rejects_metadata_wrong_path_and_later_sends():
+    task_plan = [{"id": "1", "files": ["src/config.py"]}]
+    spec = {"src/config.py": 'VERSION = "0.0.0"'}
+    segments = [
+        {"stage": "plan", "task_id": None},
+        {"stage": "implement", "task_id": "1"},
+        {"stage": "implement", "task_id": "1"},
+        {"stage": "implement", "task_id": "1"},
+        {"stage": "implement", "task_id": "1"},
+    ]
+    coverage = [
+        {"src/config.py": {"path": True, "source": True}},
+        {"src/config.py": {"path": True, "source": False}},
+        {"src/config.py": {"path": False, "source": True}},
+        {"src/config.py": {"path": True, "source": True}},
+        {"src/config.py": {"path": True, "source": True}},
+    ]
+    assert _attributed_sources(task_plan, spec, segments, coverage) == [
+        ("1", "src/config.py", 3)
+    ]
 
 
 def test_adapter_has_no_provider_or_model_imports():
