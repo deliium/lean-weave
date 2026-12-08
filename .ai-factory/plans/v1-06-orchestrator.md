@@ -91,7 +91,7 @@ Rationale: Implement the deterministic feature loop and the persistence and adap
 
 ## Requirements Reconciliation
 
-Authority: Approved ADRs and [RULES.md](../RULES.md) take precedence over previous plans and the original request where it conflicts. The 2026-11-20 clarification confirms [ADR-002](../adr/ADR-002-orchestrator-langgraph-vs-minimal.md) for MVP 1. The original request is retained as history, not as authorization for a runtime dependency. `StateGraph`, LangGraph interrupts, and LangGraph checkpointing are deferred to [v3-01-langgraph-orchestrator](v3-01-langgraph-orchestrator.md). If MVP adoption is reconsidered, propose an ADR amendment with justification, cost, and alternatives and obtain approval first.
+Authority: Approved ADRs and [RULES.md](../RULES.md) take precedence over previous plans and the original request where it conflicts. The 2026-11-20 clarification confirms [ADR-002](../adr/ADR-002-orchestrator-langgraph-vs-minimal.md) for MVP 1. The original request is retained as history, not as authorization for a runtime dependency. `StateGraph`, LangGraph interrupts, and LangGraph checkpointing are deferred to [v3-01-langgraph-orchestrator](v3-01-langgraph-orchestrator/index.md). If MVP adoption is reconsidered, propose an ADR amendment with justification, cost, and alternatives and obtain approval first.
 
 | Combination | Required behavior and persistence | Evidence |
 |---|---|---|

@@ -194,7 +194,7 @@ Rationale: This delivers public workflow commands and the worktree binding neede
 
 ## Requirements Reconciliation
 
-Authority: [ADR-002](../adr/ADR-002-orchestrator-langgraph-vs-minimal.md), [ADR-004](../adr/ADR-004-context-isolation-and-state.md), and [RULES.md](../RULES.md) constrain the current request. The delivered v1-06 contracts govern execution and persistence. The LangGraph wording in v1-06's historical request was superseded by its reconciliation section; [v3-01](v3-01-langgraph-orchestrator.md) remains deferred. The roadmap is scope guidance, not an API specification.
+Authority: [ADR-002](../adr/ADR-002-orchestrator-langgraph-vs-minimal.md), [ADR-004](../adr/ADR-004-context-isolation-and-state.md), and [RULES.md](../RULES.md) constrain the current request. The delivered v1-06 contracts govern execution and persistence. The LangGraph wording in v1-06's historical request was superseded by its reconciliation section; [v3-01](v3-01-langgraph-orchestrator/index.md) remains deferred. The roadmap is scope guidance, not an API specification.
 
 | Combination | Validation, persistence, and observable behavior | Source / acceptance evidence |
 |---|---|---|
