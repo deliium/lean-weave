@@ -77,6 +77,20 @@ class ToolCallResult:
     is_error: bool = False
 
 
+def error_result(code: str, *, feature_id: str | None = None) -> ToolCallResult:
+    """Build a fixed, allowlisted tool error without raw details."""
+
+    safe = code if code in SERVICE_MESSAGES else "operation_failed"
+    payload: dict[str, Any] = {
+        "code": safe,
+        "message": SERVICE_MESSAGES[safe],
+        "retryable": safe == "busy",
+    }
+    if feature_id is not None and _FEATURE_ID_PATTERN.fullmatch(feature_id):
+        payload["feature_id"] = feature_id
+    return ToolCallResult(structured_content=payload, is_error=True)
+
+
 @dataclass(frozen=True)
 class ToolSpec:
     name: str
@@ -292,20 +306,13 @@ class ToolRegistry:
         *,
         feature_id: str | None = None,
     ) -> ToolCallResult:
-        safe = code if code in SERVICE_MESSAGES else "operation_failed"
-        payload: dict[str, Any] = {
-            "code": safe,
-            "message": SERVICE_MESSAGES[safe],
-            "retryable": safe == "busy",
-        }
-        if feature_id is not None and _FEATURE_ID_PATTERN.fullmatch(feature_id):
-            payload["feature_id"] = feature_id
+        result = error_result(code, feature_id=feature_id)
         log.warning(
             "[Mcp.tools] outcome=error code=%s duration_ms=%s",
-            safe,
+            result.structured_content["code"],
             int((time.perf_counter() - started) * 1000),
         )
-        return ToolCallResult(structured_content=payload, is_error=True)
+        return result
 
 
 __all__ = [
@@ -316,4 +323,5 @@ __all__ = [
     "ToolListError",
     "ToolRegistry",
     "ToolSpec",
+    "error_result",
 ]

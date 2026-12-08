@@ -6,7 +6,7 @@ Mode: ultra
 Branch: `main` (existing; no branch/worktree created)  
 Created: 2026-12-08  
 Dependencies: `v3-02` (`v3-02-integration-api`)  
-Status: **In progress — activation gates passed.** Upstream cancel-probe correction committed in `3fb9462`; explicit project-owner approval of this implementation plan granted 2026-12-08.
+Status: **Implemented — all six tasks verified; documentation updated.** Upstream cancel-probe correction committed in `3fb9462`; explicit project-owner approval of this implementation plan granted 2026-12-08.
 
 ## Original Request
 
@@ -177,12 +177,12 @@ Authority: [RULES.md](../../RULES.md) and accepted [ADR-005](../../adr/ADR-005-o
 
 ### Phase 3: Local stdio and human review
 
-- [ ] Task 4: Serve bounded synchronous requests over stdio ([details](phase-03-stdio-and-human-review.md#task-4-serve-bounded-synchronous-requests-over-stdio)) (depends on 3)
-- [ ] Task 5: Require an independent human review decision ([details](phase-03-stdio-and-human-review.md#task-5-require-an-independent-human-review-decision)) (depends on 4)
+- [x] Task 4: Serve bounded synchronous requests over stdio ([details](phase-03-stdio-and-human-review.md#task-4-serve-bounded-synchronous-requests-over-stdio)) (depends on 3)
+- [x] Task 5: Require an independent human review decision ([details](phase-03-stdio-and-human-review.md#task-5-require-an-independent-human-review-decision)) (depends on 4)
 
 ### Phase 4: Offline parity and documentation
 
-- [ ] Task 6: Prove parity and document the installed adapter ([details](phase-04-parity-and-documentation.md#task-6-prove-parity-and-document-the-installed-adapter)) (depends on 4, 5)
+- [x] Task 6: Prove parity and document the installed adapter ([details](phase-04-parity-and-documentation.md#task-6-prove-parity-and-document-the-installed-adapter)) (depends on 4, 5)
 
 ## Commit Plan
 
@@ -194,6 +194,9 @@ Authority: [RULES.md](../../RULES.md) and accepted [ADR-005](../../adr/ADR-005-o
 - **Task 1 (`3fb9462`):** focused integration + dependency policy **124 passed**; full repository offline suite **1,370 passed**. Active malformed and wrong-worktree markers stop at `interrupted` (`cancel_requires_inspection`) with the marker preserved and no later dispatch; valid/absent controls unchanged.
 - **Task 2:** `uv lock --offline` added only the optional MCP closure (no existing version changed). SDK `mcp==2.3.0` / `mcp-types==2.3.0`, `LATEST_PROTOCOL_VERSION == "2026-07-28"`. SDK probe listed and invoked an inert tool over stdio. Two fresh `--no-editable` wheel environments were created outside the checkout: core is SDK-free across imports and both help aliases; the extra negotiates `2026-07-28` while normal imports/help keep `mcp`/`mcp_types` out of `sys.modules`. The literal `uv pip install` lane was blocked by a missing cached Linux wheel for `pyyaml==6.0.3`; the equivalent non-editable wheel install was used and is recorded as an offline cache setup limitation.
 - **Task 3:** `tests/adapters/mcp/test_tools.py` plus scope/start/inspection/control and dependency policy: **88 passed**. Registry ladders are grant/capability intersections; start is review-only in discovery; unknown/ungranted/decision tools, auto mode, continuations, oversize arguments and oversize projections fail before or without extra effects; real service scope, version, limit, identity, keyed duplicate/conflict, pending review, marker snapshot and archive paths are covered.
+- **Task 4:** `tests/adapters/mcp/test_stdio.py` **9 passed** in the SDK lane: modern `server/discover`/`2026-07-28` (no `initialize`), exact read-only discovery, status against a real managed feature, competing execution `busy`, responsive status and explicit cancel, same-key replay, protocol cancellation with zero marker, child-stdout wire isolation, and transport unit checks for bounded reads, invalid/oversize/unterminated frames, partial writes, the five-second write deadline, 16-slot admission, duplicate numeric IDs, cancellation folding and fixed JSON-RPC error sanitization. SDK-free CLI/logging/dependency lane: **197 passed, 2 skipped**.
+- **Task 5:** `tests/adapters/mcp/test_approval.py` **9 passed**: PTY queued input is flushed before the prompt and only a fresh exact line decides once; decline, EOF, oversize, missing controlling TTY, foreground/flush failures, ASCII-escaped control/bidi display, replay-safe gate state and no approval link from server dispatch. `tests/test_cli_mcp.py` covers both subcommands, parent-config rejection, absolute paths, operator-config requirements, missing-extra hint and no SDK import in help (**10 passed/2 skipped** without the extra; **11 passed/1 skipped** with it). Existing `test_control.py` and `test_cli_parity.py` remain the service replay/stale/competing-approval oracle.
+- **Task 6:** `tests/adapters/mcp/test_parity.py` **6 passed**: direct strict `FeatureService` review versus actual MCP start plus `wl mcp approve` terminal approval, with matching send counts, ordered per-send source/path coverage, stage order, prompt/completion/reasoning tokens, booked charge, estimates and attempts; both changed-file oracles pass. Covered V1 (default), opt-in V2 and V2 dependency coverage on `multi_file_feature`, `verify_then_repair`, and a paired plan-only interrupted case; discovery/inspection add zero sends and the adapter source has no provider/model import. `docs/mcp.md` now covers install, grants, protocol, tool/error contracts, terminal trust boundary, bounds, synchronous limits, V3 non-durability and rollback; README/CLI/integration/architecture and `.ai-factory` docs were made ADR-005-consistent. Final wheel smoke built a fresh wheel, installed non-editable core and `[mcp]` environments outside the checkout, proved the core is SDK-free with both aliases and the fixed missing-extra hint, and ran the installed extra entrypoint through real `2026-07-28` discovery/list/status. Local full lanes: core **1,402 passed / 2 skipped** (SDK-only skips), focused extra **169 passed**, full repository **1,426 passed / 1 skipped** (missing-extra test), `uv lock --check` and `git diff --check` clean. The formal `uv run` lanes hit offline-cache gaps for `pytest`/`iniconfig`; the locked development environment plus the extra lane site-packages and non-editable wheel environments were used as the equivalent offline evidence, and the stale cached uv wheel was force-reinstalled from the fresh build.
 
 ## Definition of Done
 

@@ -294,7 +294,12 @@ savings remain unvalidated.
 
 ## MVP 1 exclusions
 
-No MCP, ACP, Docker orchestration, background workers, multi-agent routers, or nested AI Factory agent launchers.
+The MVP 1 core runtime has no MCP/ACP transport, Docker orchestration,
+background workers, multi-agent routers, or nested AI Factory agent launchers.
+Optional post-MVP MCP/ACP adapters are permitted only under
+[ADR-005](../.ai-factory/adr/ADR-005-optional-external-client-protocol-adapters.md);
+they live outside the core and delegate to `FeatureService` (see
+[Local MCP adapter](mcp.md)).
 
 ## ADRs
 
@@ -304,12 +309,14 @@ No MCP, ACP, Docker orchestration, background workers, multi-agent routers, or n
 | [ADR-002](../.ai-factory/adr/ADR-002-orchestrator-langgraph-vs-minimal.md) | Orchestrator choice |
 | [ADR-003](../.ai-factory/adr/ADR-003-llm-provider-deepseek.md) | DeepSeek LLM provider |
 | [ADR-004](../.ai-factory/adr/ADR-004-context-isolation-and-state.md) | Context isolation and state |
+| [ADR-005](../.ai-factory/adr/ADR-005-optional-external-client-protocol-adapters.md) | Optional external protocol adapters |
 
 ## See Also
 
 - [Getting Started](getting-started.md) — install and verify
 - [CLI Reference](cli.md) — commands, context preview, configuration
 - [Integration API](integration-api.md) — scoped Python service over the same session
+- [Local MCP adapter](mcp.md) — optional local stdio adapter and terminal approval
 - [Standalone code tools](code-tools.md) — reads, patches, checks, Git metadata
 - [Token budget principles](../.ai-factory/references/v1-01-token-budget-principles.md) — ContextProvider rules
 - [MVP 1 acceptance criteria](../.ai-factory/references/v1-01-mvp1-acceptance-criteria.md) — architecture gate checklist

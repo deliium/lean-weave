@@ -37,6 +37,8 @@ uv run wl --config settings.yaml --log-level DEBUG --log-format json config show
 | `wl result FEATURE` | Read-only result view including bounded diff summary and terminal/archived state |
 | `wl resume FEATURE [--approve TOKEN]` | Resume an interrupted run or accept the outstanding review gate |
 | `wl cancel FEATURE` | Finalize an idle run or publish a durable cancellation request for an active run |
+| `wl mcp serve --workspace PATH [--operator-config PATH] [--allow-start] [--allow-resume] [--allow-cancel]` | Optional local MCP stdio adapter (requires the `mcp` extra); read-only unless grants are selected |
+| `wl mcp approve FEATURE_ID --workspace PATH --operator-config PATH` | Trusted foreground-terminal review decision; never an MCP tool |
 | `wl worktree inspect FEATURE` | Read-only worktree routing and cleanliness inspection |
 | `wl worktree cleanup FEATURE --confirm` | Archive recognized state and remove an eligible clean managed worktree; never deletes the branch |
 | `wl stats [--json]` | Read-only checkout-wide feature usage/context statistics |
@@ -439,16 +441,21 @@ fails with `DependencyUnavailable` instead of silently bypassing budgets.
 
 `wl feature` runs the bounded plan → implement → verify → repair loop with
 worktree isolation, approvals, and deterministic checks. Context preview remains
-a separate offline retrieval command. There is no LangGraph runtime, generic
-multi-provider router, MCP/ACP client, Docker orchestration, background worker,
-or nested coding-agent session. Architecture spikes under `spikes/` stay optional
-validation tools, not the product runner. See [MVP 1 readiness](mvp1-readiness.md).
+a separate offline retrieval command. The MVP 1 core runtime has no LangGraph
+runtime, generic multi-provider router, MCP/ACP transport, Docker orchestration,
+background worker, or nested coding-agent session. Optional post-MVP MCP/ACP
+adapters are permitted only under
+[ADR-005](../.ai-factory/adr/ADR-005-optional-external-client-protocol-adapters.md);
+see [Local MCP adapter](mcp.md). Architecture spikes under `spikes/` stay
+optional validation tools, not the product runner. See
+[MVP 1 readiness](mvp1-readiness.md).
 
 ## See Also
 
 - [Getting Started](getting-started.md) — installation and offline test environments
 - [Architecture](architecture.md) — component boundaries and decisions
 - [Integration API](integration-api.md) — client-neutral Python service over the same session
+- [Local MCP adapter](mcp.md) — optional stdio server, grants, human approval
 - [Benchmarks](benchmarks.md) — fixture corpus and token baseline tooling
 - [Context cache](context-cache.md) — opt-in cache commands and recovery
 - [MVP 1 readiness](mvp1-readiness.md) — offline/live/safety verdicts

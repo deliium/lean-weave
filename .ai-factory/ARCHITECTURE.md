@@ -25,7 +25,7 @@ CLI → WorkflowOrchestrator
         └─ MetricsCollector
 ```
 
-MVP exclusions: MCP/ACP, Docker, background workers, multi-agent routers, nested AI Factory agent sessions.
+MVP exclusions: MCP/ACP transport, Docker, background workers, multi-agent routers, nested AI Factory agent sessions. These exclusions scope the MVP 1/core runtime; optional post-MVP adapters are governed by ADR-005 and stay outside the core.
 
 ## Token strategy
 
@@ -121,6 +121,15 @@ job identity. Routing v2 adds only a submission digest to keyed records; legacy
 v1 records stay unchanged. The service is not imported by the workflow engine,
 and normal reads never dispatch an LLM call or run a Git status scan.
 
+`adapters/mcp/` is the optional post-MVP local MCP stdio adapter authorized by
+ADR-005. It is loaded only by an explicit `wl mcp serve`, imports the MCP SDK
+only on that launch, and maps a bounded tool table onto public `FeatureService`
+calls. It owns the local wire descriptors and request/response bounds but no
+orchestration, state, provider, approval policy, or durable job. The separate
+`wl mcp approve` operator process is SDK-free and calls the existing
+`review_challenge`/`decide_review` methods from a foreground terminal. The
+default install, imports and help paths stay SDK-free.
+
 `code_index/` is the optional V2 persistent index. `identity.py` binds a cache
 namespace to the resolved checkout path, device, and inode and validates an
 owner-only external cache; `models.py` owns canonical facts serialization,
@@ -202,6 +211,7 @@ oracles into the package.
 | ADR-002 | Orchestrator LangGraph vs minimal |
 | ADR-003 | LLM provider DeepSeek |
 | ADR-004 | Context isolation and state |
+| ADR-005 | Optional external client protocol adapters |
 
 ## Related references
 

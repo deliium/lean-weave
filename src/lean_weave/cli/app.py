@@ -24,6 +24,7 @@ from lean_weave.cli.commands.index import index_app
 from lean_weave.cli.commands.init import initialize
 from lean_weave.cli.commands.llm import llm_app
 from lean_weave.cli.commands.map import map_app
+from lean_weave.cli.commands.mcp import mcp_app
 from lean_weave.cli.commands.stats import stats_app
 from lean_weave.cli.options import LogFormat
 
@@ -60,6 +61,7 @@ app.add_typer(map_app, name="map")
 app.add_typer(cache_app, name="cache")
 app.add_typer(stats_app, name="stats")
 app.add_typer(benchmark_app, name="benchmark")
+app.add_typer(mcp_app, name="mcp")
 
 
 @app.callback()

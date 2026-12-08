@@ -61,6 +61,7 @@ uv run wl feature --help
 | [Context packing](docs/context-packing.md) | Token budgets, L0/L1/L2, sessions, guarded DeepSeek delivery |
 | [Repository map](docs/repository-map.md) | Compact offline maps, budgets, and indexed context preview |
 | [Worktree workflow](docs/worktree-workflow.md) | Feature CLI, approvals, cancel, cleanup |
+| [Local MCP adapter](docs/mcp.md) | Optional stdio server, grants, terminal approval, recovery |
 | [Benchmarks](docs/benchmarks.md) | Installed run/compare/report, thresholds, fixture corpus, live limits, V2 protocol |
 | [V2 readiness](docs/v2-readiness.md) | V2 end-to-end validation, token/retrieval/cache evidence, verdict and risks |
 | [V2 release evidence](docs/v2-release-evidence.md) | Clean-build binding, blind holdout protocol, offline/live dispositions, decide gates |
@@ -81,7 +82,10 @@ uv run wl feature --help
 
 ## MVP 1 exclusions
 
-No MCP, ACP, Docker orchestration, background workers, or multi-agent runtime.
+The MVP 1 core runtime has no MCP/ACP transport, Docker orchestration, background
+workers, or multi-agent runtime. Optional post-MVP adapters are permitted only
+under [ADR-005](.ai-factory/adr/ADR-005-optional-external-client-protocol-adapters.md)
+and stay outside the core; see the [Local MCP adapter](docs/mcp.md).
 
 ## License
 

@@ -7,8 +7,10 @@ second orchestrator: start, resume, review, and cancellation still run through
 `JsonCheckpointStore`, and the existing token ledger.
 
 There is no MCP, ACP, network service, background worker, scheduler, durable job
-ID, or LangGraph runtime in this surface. MCP integration requires a separate
-explicit ADR/RULES decision before any `v3-03` implementation.
+ID, or LangGraph runtime **in this surface**. MCP/ACP remain outside the MVP 1
+core runtime. Optional post-MVP protocol adapters are governed by
+[ADR-005](../.ai-factory/adr/ADR-005-optional-external-client-protocol-adapters.md)
+and must delegate through this service; see [Local MCP adapter](mcp.md).
 
 ## Scope and authority
 
@@ -226,8 +228,9 @@ CLI-created v1 routes need no migration.
 
 ## What stays outside this surface
 
-- No MCP/ACP transport, server authentication, hosted queue, durable V4 job
-  scheduler, or automatic retry.
+- No MCP/ACP transport inside this service, server authentication, hosted queue,
+  durable V4 job scheduler, or automatic retry. Optional adapters live outside
+  the core and delegate to this service.
 - No second state store, worktree registry, ledger, orchestrator, or LLM loop.
 - No patch bodies, prompts, transcripts, checkpoint payloads, or source files in
   public results.
@@ -239,5 +242,6 @@ CLI-created v1 routes need no migration.
 
 - [Architecture](architecture.md) — component boundaries and ADRs
 - [CLI reference](cli.md) — trusted local adapter and legacy commands
+- [Local MCP adapter](mcp.md) — optional stdio transport and operator approval
 - [Worktree workflow](worktree-workflow.md) — provisioning, leases, archives
 - [V2 release evidence](v2-release-evidence.md) — release protocol and claims
