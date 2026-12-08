@@ -481,6 +481,14 @@ Authority: `.ai-factory/RULES.md` and accepted ADRs define allowed architecture;
 - Task 4: **Real Air = NOT VERIFIED.** Local inventory is PyCharm `2026.3.0.2` build `263.7307.351` with bundled `air-plugin` on Linux and OpenCode `v2.4.6`; no interactive Air session, agent handoff, or authorized model call was available. Exact tuple, three evidence groups, and manual steps are recorded in `docs/air-in-pycharm.md`. **Production-provider path = NOT VERIFIED** (no DeepSeek authorization). No live pass is claimed.
 - Scope: changes are limited to one example, one guide, two documentation links, one test extension, and plan progress. No runtime, dependency, protocol, workflow, or V2 release-gate change.
 
+### Strict verification evidence (2026-12-09)
+
+- Plan integrity: one `aif:plan-mode:ultra` marker; all three Phase Index links resolve; Tasks 1–4 each map to exactly one `## Task N` section.
+- Strict suite rerun: `uv run --offline --locked --extra mcp pytest -o addopts='' -q tests/integration tests/adapters/mcp tests/test_cli_mcp.py tests/test_dependency_policy.py` → **200 passed, 6 skipped** in ~80s.
+- Lint probe: the repository has no committed ruff configuration. An ad-hoc `uv run --offline --with ruff==0.17.5 ruff check tests/adapters/mcp/test_stdio.py` reports **I001 + five SIM117** findings, and the pre-change `HEAD~1` copy of the same file reports the **same six** findings. The v3-05 edit therefore introduces **no new lint findings**; changing unrelated nested-`with` style was intentionally left out of this docs/test scope.
+- Live Air remains **NOT VERIFIED**: PyCharm `2026.3.0.2` and the bundled `air-plugin` are present, but no operator-driven Air agent session or paid-provider authorization was available. The exact manual procedure is in `docs/air-in-pycharm.md`; no compatibility claim is made.
+- Unrelated untracked `.ai-factory/plans/v3-06-client-security/` is outside this plan and was not evaluated.
+
 ## Definition of Done
 
 - The read-only Air example, setup, optional control grants, approval, restart, troubleshooting and removal are documented; the example is executed by offline protocol tests using installed `wl` and deterministic fixtures.
