@@ -828,7 +828,13 @@ class MinimalWorkflowOrchestrator:
             if prepared is not None:
                 prepared.finish("unconfirmed")
             effect = None
-            if self._control is None or self._control.pending_effect is None:
+            control = self._control
+            if control is None or (
+                control.pending_effect is None and control.applied_effect is None
+            ):
+                # Neither guard survived: synthesize one so resume cannot
+                # dispatch again. If an applied guard survived (for example a
+                # failed V2 post-confirmation callback), keep its exact ID.
                 effect = PendingEffect(
                     kind=EffectKind.PATCH,
                     operation_id=f"patch-{uuid.uuid4().hex}",
@@ -1358,9 +1364,22 @@ class MinimalWorkflowOrchestrator:
         if pending.operation_id != operation_id:
             raise StateConflict("Pending effect identity does not match")
         if committed and pending.kind is EffectKind.PATCH:
-            control.applied_effect = pending.model_copy(update={"confirmed": True})
+            applied = pending.model_copy(update={"confirmed": True})
+            candidate = control.model_copy(
+                update={"applied_effect": applied, "pending_effect": None}
+            )
+            # Publish the promotion before mutating the live control. A failed
+            # save must leave the original pending guard and prior applied
+            # evidence intact so the caller can stop without acknowledging an
+            # edit whose workflow outcome was never durably recorded.
+            self._store.save_checkpoint(self._require_state(), candidate)  # type: ignore[attr-defined]
+            control.applied_effect = applied
             control.pending_effect = None
-            self._persist()
+            log.debug(
+                "[Orchestrator.effect] feature=%s operation=%s outcome=applied",
+                control.feature_id,
+                operation_id,
+            )
             return
         control.pending_effect = None
         self._persist()

@@ -328,8 +328,19 @@ class WorkflowTools:
         if self._after_patch is not None:
             try:
                 self._after_patch(operation_id, True)
-            except Exception:  # noqa: BLE001 - keep the marker for a safe interrupt
-                log.warning("[Workflow.tools] operation=apply_patch outcome=marker_clear_failed")
+            except Exception:  # noqa: BLE001 - bytes committed, acknowledgement lost
+                # The commit is real but the workflow could not confirm it.
+                # Preserve the guard and stop the loop instead of reporting an
+                # ordinary committed result to the model.
+                log.warning(
+                    "[Workflow.tools] operation=apply_patch outcome=post_commit_callback_failed"
+                )
+                return ToolCallResult(
+                    status="committed_unconfirmed",
+                    content=result.model_dump(mode="json"),
+                    committed=True,
+                    unconfirmed=True,
+                )
         log.info(
             "[Workflow.tools] operation=apply_patch outcome=committed added=%s removed=%s",
             result.lines_added,

@@ -1,5 +1,8 @@
+import json
+
 import pytest
 
+import lean_weave.workflow.tools as tools_module
 from lean_weave.config.models import AppConfig, ToolsConfig, WorkflowConfig
 from lean_weave.errors import (
     BudgetExceededError,
@@ -7,8 +10,10 @@ from lean_weave.errors import (
     PlanValidationError,
     ProviderError,
     ReviewRefusal,
+    StateError,
 )
 from lean_weave.executor.approval import approve_tools
+from lean_weave.executor.models import file_revision
 from lean_weave.providers.mock import MockLLMProvider
 from lean_weave.schemas import (
     SCHEMA_VERSION,
@@ -134,6 +139,22 @@ def _orchestrator(tmp_path, provider, runner, *, config=None, context=None):
         tools=tools,
         plan_policy=_policy(),
     ), store, approval
+
+
+def _fresh_orchestrator(tmp_path, provider, runner, approval):
+    store = JsonCheckpointStore(tmp_path)
+    return (
+        MinimalWorkflowOrchestrator(
+            config=WorkflowConfig(max_retries=2),
+            llm_provider=provider,
+            context_provider=FakeContext(),
+            state_store=store,
+            verification_runner=runner,
+            tools=WorkflowTools(approval, task_files=[], checks_ready=True),
+            plan_policy=_policy(),
+        ),
+        store,
+    )
 
 
 def _seed(store, approval, state, control=None):
@@ -794,6 +815,300 @@ def test_resume_with_committed_patch_outcome_missing_fails_closed(tmp_path):
     assert result.stage is Stage.FAILED
     assert orchestrator.result("dead-edit").reason == "manual_inspection"
     assert provider.requests == []
+
+
+def _patch_call(call_id, revision, *, old="value = 1", new="value = 2"):
+    diff = (
+        "--- a/src/a.py\n+++ b/src/a.py\n"
+        f"@@ -1,1 +1,1 @@\n-{old}\n+{new}\n"
+    )
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {
+            "name": "apply_patch",
+            "arguments": json.dumps(
+                {
+                    "path": "src/a.py",
+                    "expected_revision": revision,
+                    "diff": diff,
+                }
+            ),
+        },
+    }
+
+
+def _read_call(call_id):
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {
+            "name": "read_range",
+            "arguments": json.dumps({"path": "src/a.py", "start_line": 1, "end_line": 1}),
+        },
+    }
+
+
+def _tool_calls_response(calls):
+    return {
+        "message": {"role": "assistant", "content": None, "tool_calls": calls},
+        "usage": _usage(),
+        "usage_reported": True,
+    }
+
+
+def _install_confirmation_fault(
+    store,
+    *,
+    after_real_save: bool,
+    persistent: bool,
+    fail_on_promotion: int = 1,
+):
+    """Fail only when a committed patch guard is promoted to applied."""
+
+    original = store.save_checkpoint
+    promotions = 0
+    failed = False
+    last_pending = None
+    captured = {}
+
+    def save(state, control):
+        nonlocal promotions, failed, last_pending
+        applied = control.applied_effect
+        if (
+            control.pending_effect is not None
+            and control.pending_effect.confirmed is False
+        ):
+            last_pending = control.pending_effect.operation_id
+        promoting = (
+            applied is not None
+            and applied.confirmed
+            and control.pending_effect is None
+        )
+        if promoting and not failed:
+            promotions += 1
+            if promotions == fail_on_promotion:
+                captured["pending_operation_id"] = last_pending
+                captured["operation_id"] = applied.operation_id
+                captured["plan_spend"] = control.plan_spend.model_copy(deep=True)
+                captured["task_spend"] = {
+                    key: value.model_copy(deep=True)
+                    for key, value in control.task_spend.items()
+                }
+                if after_real_save:
+                    original(state, control)
+                failed = True
+                raise StateError("injected confirmation fault")
+        if failed and persistent:
+            raise StateError("injected persistent save fault")
+        return original(state, control)
+
+    store.save_checkpoint = save  # type: ignore[method-assign]
+    return original, captured
+
+
+def _assert_capture_preserved(store, feature_id, captured):
+    assert captured["operation_id"] == captured["pending_operation_id"]
+    envelope = store.load_checkpoint(feature_id)
+    assert envelope.control.plan_spend == captured["plan_spend"]
+    assert envelope.control.task_spend == captured["task_spend"]
+    return envelope
+
+
+@pytest.mark.parametrize("after_real_save", [False, True])
+@pytest.mark.parametrize("persistent", [False, True])
+def test_patch_confirmation_failure_stops_before_next_tool_and_round(
+    tmp_path, monkeypatch, after_real_save, persistent
+):
+    revision = file_revision(b"value = 1\n")
+    provider = MockLLMProvider(
+        [
+            _plan_response(),
+            _tool_calls_response([_patch_call("c1", revision), _read_call("c2")]),
+            _final("spare"),
+        ]
+    )
+    runner = ScriptedRunner([])
+    orchestrator, store, approval = _orchestrator(tmp_path, provider, runner)
+    calls = {"patch": 0, "read": 0}
+    original_patch = tools_module.apply_patch
+    original_read = tools_module.read_range
+
+    def patch_spy(approval, request):
+        calls["patch"] += 1
+        return original_patch(approval, request)
+
+    def read_spy(approval, request):
+        calls["read"] += 1
+        return original_read(approval, request)
+
+    monkeypatch.setattr(tools_module, "apply_patch", patch_spy)
+    monkeypatch.setattr(tools_module, "read_range", read_spy)
+    original_save, captured = _install_confirmation_fault(
+        store, after_real_save=after_real_save, persistent=persistent
+    )
+
+    if persistent:
+        with pytest.raises(StateError):
+            orchestrator.run_feature("fault", "edit a")
+        store.save_checkpoint = original_save  # type: ignore[method-assign]
+        envelope = _assert_capture_preserved(store, "fault", captured)
+        if after_real_save:
+            assert envelope.control.applied_effect is not None
+            assert envelope.control.applied_effect.operation_id == captured["operation_id"]
+            assert envelope.control.pending_effect is None
+        else:
+            assert envelope.control.pending_effect is not None
+            assert envelope.control.pending_effect.operation_id == captured["operation_id"]
+            assert envelope.control.pending_effect.confirmed is False
+            assert envelope.control.applied_effect is None
+    else:
+        state = orchestrator.run_feature("fault", "edit a")
+        assert state.stage is Stage.INTERRUPTED
+        assert state.interrupt["reason"] == "committed_unconfirmed"
+        envelope = _assert_capture_preserved(store, "fault", captured)
+        assert envelope.control.pending_effect is not None
+        assert envelope.control.pending_effect.operation_id == captured["operation_id"]
+        assert envelope.control.pending_effect.confirmed is False
+        assert envelope.control.applied_effect is None
+
+    assert calls == {"patch": 1, "read": 0}
+    assert [request["stage"] for request in provider.requests] == ["plan", "implement"]
+    assert provider.remaining == 1
+    assert runner.run_calls == 0
+    assert (tmp_path / "ws/src/a.py").read_text(encoding="utf-8") == "value = 2\n"
+
+    resumed_provider = MockLLMProvider([])
+    resumed_runner = ScriptedRunner([])
+    resumed, _fresh_store = _fresh_orchestrator(
+        tmp_path, resumed_provider, resumed_runner, approval
+    )
+    resumed_state = resumed.resume("fault")
+    assert resumed_provider.requests == []
+    assert resumed_runner.run_calls == 0
+    assert (tmp_path / "ws/src/a.py").read_text(encoding="utf-8") == "value = 2\n"
+    if persistent and after_real_save:
+        assert resumed_state.stage is Stage.FAILED
+        assert resumed.result("fault").reason == "manual_inspection"
+    else:
+        assert resumed_state.stage is Stage.INTERRUPTED
+        assert resumed_state.interrupt["reason"] in {
+            "unresolved_effect",
+        }
+
+
+def test_second_patch_confirmation_failure_preserves_distinct_guards(tmp_path, monkeypatch):
+    first_revision = file_revision(b"value = 1\n")
+    second_revision = file_revision(b"value = 2\n")
+    provider = MockLLMProvider(
+        [
+            _plan_response(),
+            _tool_calls_response(
+                [
+                    _patch_call("c1", first_revision),
+                    _patch_call("c2", second_revision, old="value = 2", new="value = 3"),
+                    _read_call("c3"),
+                ]
+            ),
+            _final("spare"),
+        ]
+    )
+    runner = ScriptedRunner([])
+    orchestrator, store, approval = _orchestrator(tmp_path, provider, runner)
+    calls = {"patch": 0, "read": 0}
+    original_patch = tools_module.apply_patch
+    original_read = tools_module.read_range
+
+    def patch_spy(approval, request):
+        calls["patch"] += 1
+        return original_patch(approval, request)
+
+    def read_spy(approval, request):
+        calls["read"] += 1
+        return original_read(approval, request)
+
+    monkeypatch.setattr(tools_module, "apply_patch", patch_spy)
+    monkeypatch.setattr(tools_module, "read_range", read_spy)
+    _original_save, captured = _install_confirmation_fault(
+        store,
+        after_real_save=False,
+        persistent=False,
+        fail_on_promotion=2,
+    )
+
+    state = orchestrator.run_feature("two", "edit a")
+
+    assert state.stage is Stage.INTERRUPTED
+    assert state.interrupt["reason"] == "committed_unconfirmed"
+    envelope = _assert_capture_preserved(store, "two", captured)
+    applied = envelope.control.applied_effect
+    pending = envelope.control.pending_effect
+    assert applied is not None and pending is not None
+    assert applied.operation_id != pending.operation_id
+    assert pending.operation_id == captured["operation_id"]
+    assert applied.confirmed is True
+    assert pending.confirmed is False
+    assert calls == {"patch": 2, "read": 0}
+    assert [request["stage"] for request in provider.requests] == ["plan", "implement"]
+    assert provider.remaining == 1
+    assert runner.run_calls == 0
+    assert (tmp_path / "ws/src/a.py").read_text(encoding="utf-8") == "value = 3\n"
+
+    resumed_provider = MockLLMProvider([])
+    resumed_runner = ScriptedRunner([])
+    resumed, _fresh_store = _fresh_orchestrator(
+        tmp_path, resumed_provider, resumed_runner, approval
+    )
+    resumed_state = resumed.resume("two")
+    assert resumed_state.stage is Stage.INTERRUPTED
+    assert resumed_state.interrupt["reason"] == "unresolved_effect"
+    assert resumed_provider.requests == []
+    assert resumed_runner.run_calls == 0
+    assert (tmp_path / "ws/src/a.py").read_text(encoding="utf-8") == "value = 3\n"
+
+
+def test_verification_result_save_failure_preserves_check_guard(tmp_path):
+    provider = MockLLMProvider([_final()])
+    runner = ScriptedRunner([VerificationResult(status=VerificationStatus.PASS)])
+    orchestrator, store, approval = _orchestrator(tmp_path, provider, runner)
+    original = store.save_checkpoint
+    observed = {}
+
+    def save(state, control):
+        if (
+            control.pending_effect is not None
+            and control.pending_effect.kind is EffectKind.CHECK
+        ):
+            observed["check"] = control.pending_effect.operation_id
+        if state.stage is Stage.DONE and state.verification is not None:
+            raise StateError("injected verification result save fault")
+        return original(state, control)
+
+    store.save_checkpoint = save  # type: ignore[method-assign]
+    spec = SingleTaskSpec(id="1", title="edit", file="src/a.py", check_ids=["parse"])
+    with pytest.raises(StateError):
+        orchestrator.run_simple("verify-fault", "edit a", spec)
+    store.save_checkpoint = original  # type: ignore[method-assign]
+
+    envelope = store.load_checkpoint("verify-fault")
+    assert envelope.state.stage is Stage.VERIFY
+    assert envelope.state.verification is None
+    assert envelope.control.pending_effect is not None
+    assert envelope.control.pending_effect.kind is EffectKind.CHECK
+    assert envelope.control.pending_effect.operation_id == observed["check"]
+    assert runner.run_calls == 1
+
+    resumed_provider = MockLLMProvider([])
+    resumed_runner = ScriptedRunner([])
+    resumed, _fresh_store = _fresh_orchestrator(
+        tmp_path, resumed_provider, resumed_runner, approval
+    )
+    resumed_state = resumed.resume("verify-fault")
+    assert resumed_state.stage is Stage.INTERRUPTED
+    assert resumed_state.interrupt["reason"] == "unresolved_effect"
+    assert resumed_provider.requests == []
+    assert resumed_runner.run_calls == 0
+    assert resumed.result("verify-fault").reason == "unresolved_effect"
 
 
 def test_verification_outcome_and_marker_clear_in_one_checkpoint(tmp_path):

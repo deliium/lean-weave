@@ -32,6 +32,10 @@ from benchmarks.offline import (
     worktree_for,
     write_operator_config,
 )
+from lean_weave.errors import StateError
+from lean_weave.integration import FeatureService, WorkspaceScope
+from lean_weave.workflow.context_lifecycle import WorkflowContextAdapter
+from lean_weave.workflow.state import EffectKind, JsonCheckpointStore
 from lean_weave.worktree.git import preflight_repository
 from lean_weave.worktree.registry import feature_routing_path, routing_root
 
@@ -345,6 +349,129 @@ def test_committed_unconfirmed_requires_manual_inspection(tmp_path: Path, monkey
     assert again_view["status"] in {"interrupted", "failed"}
     assert resume_transport.send_count == 0
     assert "return a + b" in (worktree / "src" / "calc.py").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("context_mode", ["v1", "v2"])
+def test_post_edit_failure_blocks_cli_to_service_recovery(
+    tmp_path: Path, monkeypatch, context_mode: str
+):
+    case = prepare_case(
+        "multi_file_feature", tmp_path / context_mode, context_mode=context_mode
+    )
+    script = success_script(case.manifest, case.shadow)
+    expected_spend = sum(int(step["usage"]["total_tokens"]) for step in script[:2])
+    first_path = case.manifest.task_plan[0]["files"][0]
+    expected_first = intended_edit_files(case.manifest.id)[first_path]
+    baseline = {
+        path: (case.origin / path).read_bytes()
+        for path in case.manifest.write_paths
+        if path != first_path
+    }
+    transport = ScriptedTransport(script)
+    install_gateway_transport(monkeypatch, transport)
+    bind_feature_session(monkeypatch, case.origin)
+    fired = {"value": False}
+
+    if context_mode == "v1":
+        original_save = JsonCheckpointStore.save_checkpoint
+
+        def save(self, state, control):
+            applied = control.applied_effect
+            if (
+                not fired["value"]
+                and applied is not None
+                and applied.confirmed
+                and applied.kind is EffectKind.PATCH
+                and control.pending_effect is None
+            ):
+                fired["value"] = True
+                raise StateError("injected post-edit confirmation fault")
+            return original_save(self, state, control)
+
+        monkeypatch.setattr(JsonCheckpointStore, "save_checkpoint", save)
+    else:
+        original_note = WorkflowContextAdapter.note_patch
+
+        def note_patch(self, paths, revision=None):
+            if not fired["value"]:
+                fired["value"] = True
+                raise StateError("injected post-edit context fault")
+            return original_note(self, paths, revision)
+
+        monkeypatch.setattr(WorkflowContextAdapter, "note_patch", note_patch)
+
+    started = invoke_cli(
+        "--config",
+        str(case.config_path),
+        "feature",
+        case.manifest.request,
+        "--auto",
+    )
+    assert started.exit_code == 0, started.stdout + started.stderr
+    view = parse_view(started.stdout)
+    assert view["status"] == "interrupted"
+    assert fired["value"] is True
+    # Plan and the first patch turn only. The spare final response stays unused.
+    assert transport.send_count == 2
+
+    feature_id = view["feature_id"]
+    worktree = worktree_for(case.origin, feature_id)
+    assert (worktree / first_path).read_text(encoding="utf-8") == expected_first
+    for path, payload in baseline.items():
+        assert (worktree / path).read_bytes() == payload
+
+    journal = journal_for(worktree)
+    snapshot = journal.reporting_snapshot(feature_id)
+    assert snapshot.available is True
+    assert len(snapshot.attempts) == 2
+    assert snapshot.unresolved_charge == 0
+    assert journal.spent(feature_id) == expected_spend
+    journal_path = worktree / ".lean-weave" / "metrics" / "llm-usage.jsonl"
+    journal_bytes = journal_path.read_bytes()
+    fixture_bytes = {
+        path: (worktree / path).read_bytes() for path in case.manifest.write_paths
+    }
+
+    service = FeatureService(
+        WorkspaceScope(case.origin, frozenset({"read", "resume"}))
+    )
+    status = service.status({"feature_id": feature_id})
+    assert (status.status, status.reason, status.next_action) == (
+        "interrupted",
+        "inspection_required",
+        "inspect",
+    )
+    result = service.result({"feature_id": feature_id})
+    assert (result.feature.status, result.feature.reason, result.feature.next_action) == (
+        "interrupted",
+        "inspection_required",
+        "inspect",
+    )
+    assert result.verification is None
+    resumed_status = service.resume({"feature_id": feature_id})
+    assert (
+        resumed_status.status,
+        resumed_status.reason,
+        resumed_status.next_action,
+    ) == ("interrupted", "inspection_required", "inspect")
+    assert transport.send_count == 2
+
+    resume_transport = ScriptedTransport([])
+    install_gateway_transport(monkeypatch, resume_transport)
+    resumed = invoke_cli("--config", str(case.config_path), "resume", feature_id)
+    assert resumed.exit_code == 0, resumed.stdout + resumed.stderr
+    resumed_view = parse_view(resumed.stdout)
+    assert resumed_view["status"] in {"interrupted", "failed"}
+    assert resumed_view["reason"] in {
+        "unresolved_effect",
+        "manual_inspection",
+        "inspection_required",
+    }
+    assert resume_transport.send_count == 0
+    assert journal_path.read_bytes() == journal_bytes
+    assert {
+        path: (worktree / path).read_bytes() for path in case.manifest.write_paths
+    } == fixture_bytes
 
 
 def test_idle_cancel_and_active_cooperative_cancel(tmp_path: Path, monkeypatch):

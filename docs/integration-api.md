@@ -192,6 +192,10 @@ status = service.cancel({"feature_id": feature_id})
 - `resume` never accepts approval fields. A healthy pending review returns
   `interrupted / review_pending / review` without dispatch or gate mutation.
   Terminal or archived runs return their stored status without config.
+- A committed patch whose workflow acknowledgement could not be saved is an
+  `inspection_required` case even when the worktree bytes already changed. The
+  checkpoint retains the original pending or applied effect identity; `resume`
+  neither repeats the edit nor dispatches another provider round or check.
 - Nonterminal execution requires a revalidated trusted config and frozen
   authority. Unsafe pending effects, applied effects, in-flight stages, open
   attempts, authority drift, and ambiguous continuation are reported for
