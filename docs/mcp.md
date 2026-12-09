@@ -132,10 +132,38 @@ oversize input, decline, or losing the foreground sends no decision. A decline
 leaves the pending gate untouched. Service failures fail closed; the command
 never requests a new challenge or retries automatically.
 
+A pending challenge is valid for 24 hours from issuance on the UTC wall clock.
+After that the command reports the fixed service refusal and sends no decision;
+`wl status` shows `review_pending / inspect`. Reading status or rerunning
+`wl mcp approve` does not renew the gate. Cancel the old feature and start a
+fresh review when the operator still wants the work.
+
+The final receipt is written only after `decide_review` returns. If that write
+fails, the command reports `decision_result_display_failed`: the decision may
+already be applied, so inspect `wl status` instead of retrying. A pre-decision
+display failure sends no decision. A decision call whose outcome cannot be
+confirmed (`state_unavailable`, `operation_failed`, `operation_uncertain`,
+`not_found`) also requires inspection by feature ID. None of these states mean
+"not applied".
+
+The adapter writes no audit file or event sink; default diagnostics are redacted
+stderr. An operator who chooses to keep a sanitized incident excerpt should store
+only UTC time, operation/component, feature ID where needed, fixed reason or
+outcome, budget coverage/denial, and stop intent versus observed terminal state.
+Keep it local with owner-only permissions for at most 30 days and delete it
+manually. Do not retain raw stdout/stderr, terminal transcripts, prompts, source,
+tokens/hashes, environment, full requests, or vendor frames. Existing checkpoint,
+cancel-marker, routing/archive, and journal records follow their normal worktree
+lifecycle; never truncate them to reset spend.
+
 TTY checks prove a foreground terminal launch. They are **not authentication**:
 a same-user agent that also controls the terminal is outside this trust
-boundary. The existing `wl resume --approve` command remains available and
-unchanged.
+boundary. The existing `wl resume --approve` command remains available with the
+same 24-hour expiry and the same operator-only handling of its stdout/argv.
+
+OMP RPC prompts/forms and Herdr pane or process status are third-party
+observations. They never confer approval, cancellation, or stop authority; only
+the trusted service/CLI gate with an explicit operator action does.
 
 ## Process ownership and recovery
 

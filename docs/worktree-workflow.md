@@ -44,6 +44,22 @@ limit drift, or `state_dir` drift refuses resume before another provider
 dispatch (`authority_drift` / `state_dir_drift`). Start a new feature instead of
 widening an old gate.
 
+The gate expires 24 hours after issuance on the UTC wall clock. An expired or
+old-format token, or a clock that cannot be read, is refused with
+`review_expired`; nothing is dispatched, the gate is not consumed, and
+`wl status` shows `review_pending / inspect`. Reading status does not renew the
+gate. A wall-clock rollback into the original validity window can make an
+unconsumed token appear fresh; after a known clock discontinuity, cancel and
+inspect instead of reusing it.
+
+Treat the printed token and the `resume --approve` argv as sensitive operator
+surfaces. Run the command yourself and keep those streams out of agent tooling,
+shell history or recordings, and logs. A decision whose receipt could not be
+displayed may already have been applied: inspect status by feature ID instead of
+retrying. If the gate is expired, cancel the old feature with `wl cancel`,
+inspect the result, and start a fresh `--review` run when the work is still
+wanted. Do not edit the checkpoint or reissue the old gate.
+
 A linked worktree isolates Git content; it is **not** an OS execution sandbox.
 Public acceptance checks must be trusted external data-only commands. There is
 no public workspace-code isolation backend in MVP 1.

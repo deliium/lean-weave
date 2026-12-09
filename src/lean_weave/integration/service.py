@@ -58,7 +58,11 @@ from lean_weave.executor.models import normalize_tool_path
 from lean_weave.context.policy import contains_secret, is_hard_denied
 from lean_weave.logging_setup import configured_secret_values, get_logger
 from lean_weave.schemas import Stage
-from lean_weave.workflow.lifecycle import ExecutionMode, plan_digest
+from lean_weave.workflow.lifecycle import (
+    ExecutionMode,
+    plan_digest,
+    review_token_is_fresh,
+)
 from lean_weave.workflow.results import WorkflowStatus, project_result
 from lean_weave.workflow.session import FeatureSession, KeyedStartDuplicate
 from lean_weave.workflow.state import JsonCheckpointStore, workspace_identity
@@ -937,6 +941,8 @@ class FeatureService:
             )
         ):
             raise ServiceError("inspection_required")
+        if not review_token_is_fresh(gate.token):
+            raise ServiceError(eligibility_refusal)
         plan = state.plan
         if len(plan.tasks) > 32:
             raise ServiceError("review_unavailable")
@@ -1045,20 +1051,24 @@ class FeatureService:
         unsafe = self._unsafe_effect(control, include_open=False)
         gate = getattr(control, "review_gate", None)
         unaccepted_gate = gate is not None and not gate.accepted
+        review_eligible = not self._unsafe_effect(control, include_open=True)
         if (
             unaccepted_gate
-            and not unsafe
+            and review_eligible
             and not marker
             and state.stage not in {Stage.DONE, Stage.FAILED}
         ):
             # Covers the window before the pause checkpoint lands, not only an
             # explicit interrupted stage.
+            fresh = gate.token is not None and review_token_is_fresh(gate.token)
             return FeatureStatus(
                 feature_id=record.feature_id,
                 status="interrupted",
                 stage=state.stage.value,
                 reason="review_pending",
-                next_action="none" if archived else "review",
+                next_action=(
+                    "none" if archived else ("review" if fresh else "inspect")
+                ),
                 cancel_requested=marker,
                 archived=archived,
             )

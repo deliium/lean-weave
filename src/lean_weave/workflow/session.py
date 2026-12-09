@@ -32,7 +32,12 @@ from lean_weave.logging_setup import get_logger
 from lean_weave.metrics.jsonl import JsonlMetricsCollector
 from lean_weave.schemas import FeatureState, Stage
 from lean_weave.verify.process import IsolationBackend
-from lean_weave.workflow.lifecycle import ExecutionMode, authority_digest, plan_digest
+from lean_weave.workflow.lifecycle import (
+    ExecutionMode,
+    authority_digest,
+    plan_digest,
+    review_token_is_fresh,
+)
 from lean_weave.workflow.context_lifecycle import context_authority_material
 from lean_weave.workflow.orchestrator import MinimalWorkflowOrchestrator
 from lean_weave.workflow.planning import PlanPolicy
@@ -428,7 +433,13 @@ class FeatureSession:
                 if expected_plan_digest is not None:
                     decision["expected_plan_digest"] = expected_plan_digest
             state = orchestrator.resume(safe, decision)
-            workflow = orchestrator.result(safe)
+            current_envelope = (
+                store.load_checkpoint_scoped(safe)
+                if self._scoped
+                else store.load_checkpoint(safe)
+            )
+            state = current_envelope.state
+            workflow = project_result(state, current_envelope.control)
             if workflow.status is WorkflowStatus.CANCELLED:
                 self._manager.consume_cancel_marker(safe)
         finally:
@@ -438,7 +449,7 @@ class FeatureSession:
             state,
             workflow,
             config_path=config_path,
-            control=envelope.control,
+            control=current_envelope.control,
         )
 
     def status(self, feature_id: str) -> FeatureView:
@@ -860,13 +871,31 @@ class FeatureSession:
             gate = control.review_gate
             if gate is not None and not gate.accepted:
                 digest = gate.plan_digest
-                token = gate.token
-                if token is not None:
-                    command = (
-                        f"wl --config {config_path} resume {feature_id} --approve {token}"
-                        if config_path is not None
-                        else f"wl --config <operator-config> resume {feature_id} --approve {token}"
+                actionable = (
+                    not archived
+                    and not cancel_requested
+                    and state.stage not in {Stage.DONE, Stage.FAILED}
+                    and not any(
+                        getattr(control, name, None) is not None
+                        for name in (
+                            "pending_effect",
+                            "applied_effect",
+                            "inflight_stage",
+                            "open_attempt",
+                        )
                     )
+                )
+                if actionable:
+                    if gate.token is None or not review_token_is_fresh(gate.token):
+                        status = "interrupted"
+                        reason = "review_expired"
+                    else:
+                        token = gate.token
+                        command = (
+                            f"wl --config {config_path} resume {feature_id} --approve {token}"
+                            if config_path is not None
+                            else f"wl --config <operator-config> resume {feature_id} --approve {token}"
+                        )
         if digest is None and state.plan is not None:
             digest = plan_digest(state.plan)
         plan_goal = state.plan.goal if state.plan is not None else None
@@ -876,6 +905,13 @@ class FeatureSession:
                 (task.id, task.title, tuple(task.files))
                 for task in state.plan.tasks[:32]
             )
+        next_action = self._next_action(
+            record.phase if record is not None else ProvisioningPhase.READY,
+            state,
+            workflow,
+        )
+        if reason == "review_expired":
+            next_action = "inspect"
         return FeatureView(
             feature_id=feature_id,
             status=status,
@@ -883,11 +919,7 @@ class FeatureSession:
             stage=state.stage.value,
             worktree_path=worktree_path,
             branch=branch,
-            next_action=self._next_action(
-                record.phase if record is not None else ProvisioningPhase.READY,
-                state,
-                workflow,
-            ),
+            next_action=next_action,
             plan_digest=digest,
             approval_token=token,
             approval_command=command,

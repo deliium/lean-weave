@@ -51,6 +51,7 @@ from lean_weave.workflow.lifecycle import (
     parse_resume_decision,
     plan_digest,
     publish_review_gate,
+    review_token_is_fresh,
     validate_review_approval,
 )
 from lean_weave.workflow.planning import (
@@ -299,6 +300,8 @@ class MinimalWorkflowOrchestrator:
                 and self._control.mode is ExecutionMode.REVIEW
             ):
                 if not self._accept_review(decision, strict=strict):
+                    if self._state.stage is Stage.INTERRUPTED:
+                        return self._state
                     return self._interrupt("review_pending")
             refusal = self._approval_refusal()
             if refusal is not None:
@@ -507,15 +510,23 @@ class MinimalWorkflowOrchestrator:
         if control is not None:
             control.inflight_stage = None
         if control is not None and control.mode is ExecutionMode.REVIEW:
-            gate = publish_review_gate(
-                feature_id=state.feature_id,
-                plan=plan,
-                policy=policy,
-                workspace=self._workspace,
-                head=control.pinned_head or self._pinned_head,
-                baseline_fingerprint=baseline_after,
-                extra=self._binding_material(),
-            )
+            try:
+                gate = publish_review_gate(
+                    feature_id=state.feature_id,
+                    plan=plan,
+                    policy=policy,
+                    workspace=self._workspace,
+                    head=control.pinned_head or self._pinned_head,
+                    baseline_fingerprint=baseline_after,
+                    extra=self._binding_material(),
+                )
+            except DependencyUnavailable:
+                log.warning(
+                    "[Orchestrator.plan] feature=%s outcome=review_clock_unavailable",
+                    state.feature_id,
+                )
+                self._terminal(WorkflowStatus.FAILED, "review_clock_unavailable")
+                return
             control.review_gate = gate
             # One atomic checkpoint: plan + gate, then pause before any write.
             self._persist()
@@ -1293,6 +1304,12 @@ class MinimalWorkflowOrchestrator:
                 raise ReviewRefusal("inspection_required") from None
             if cancel_requested:
                 raise ReviewRefusal("approval_conflict")
+        if not review_token_is_fresh(parsed.token):
+            log.warning("[Orchestrator.resume] outcome=review_expired")
+            if strict:
+                raise ReviewRefusal("approval_conflict")
+            self._interrupt("review_expired")
+            return False
         control.review_gate = gate.model_copy(update={"accepted": True, "token": None})
         self._persist()
         log.info("[Orchestrator.resume] feature=%s outcome=review_accepted", state.feature_id)

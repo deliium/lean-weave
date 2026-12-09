@@ -3,9 +3,11 @@ import json
 import pytest
 
 import lean_weave.workflow.tools as tools_module
+import lean_weave.workflow.lifecycle as lifecycle
 from lean_weave.config.models import AppConfig, ToolsConfig, WorkflowConfig
 from lean_weave.errors import (
     BudgetExceededError,
+    DependencyUnavailable,
     InvalidTransition,
     PlanValidationError,
     ProviderError,
@@ -620,6 +622,196 @@ def test_strict_acceptance_rechecks_cancellation_probe(
     assert after.control.review_gate.token == token
     assert len(provider.requests) == 1
     assert runner.run_calls == 0
+
+
+def test_strict_acceptance_rechecks_expiry_at_the_cutoff(tmp_path, monkeypatch):
+    from lean_weave.workflow.lifecycle import ExecutionMode
+
+    clock = {"now": 1_700_000_000}
+    monkeypatch.setattr(lifecycle, "_review_now_seconds", lambda: clock["now"])
+    provider = MockLLMProvider([_plan_response(), _final()])
+    runner = ScriptedRunner([VerificationResult(status=VerificationStatus.PASS)])
+    store = JsonCheckpointStore(tmp_path)
+    approval = _approval(tmp_path)
+    tools = WorkflowTools(approval, task_files=[], checks_ready=True)
+    fingerprint = "sha256:" + "e" * 64
+    armed = {"on": False, "count": 0}
+
+    def probe() -> bool:
+        if not armed["on"]:
+            return False
+        armed["count"] += 1
+        if armed["count"] >= 2:
+            clock["now"] += lifecycle.REVIEW_TOKEN_LIFETIME_SECONDS
+        return False
+
+    orchestrator = MinimalWorkflowOrchestrator(
+        config=WorkflowConfig(),
+        llm_provider=provider,
+        context_provider=FakeContext(),
+        state_store=store,
+        verification_runner=runner,
+        tools=tools,
+        plan_policy=_policy(),
+        mode=ExecutionMode.REVIEW,
+        pinned_head="e" * 40,
+        baseline_fingerprint=lambda: fingerprint,
+        cancel_check=probe,
+    )
+    paused = orchestrator.run_feature("expiry-check", "edit a")
+    assert paused.interrupt["reason"] == "review_pending"
+    envelope = store.load_checkpoint("expiry-check")
+    token = envelope.control.review_gate.token
+    digest = envelope.control.review_gate.plan_digest
+    path = tmp_path / ".lean-weave" / "workflow" / "expiry-check.json"
+    before = path.read_bytes()
+    armed["on"] = True
+
+    with pytest.raises(ReviewRefusal) as refused:
+        orchestrator.resume(
+            "expiry-check",
+            {
+                "kind": "approve_review",
+                "token": token,
+                "expected_plan_digest": digest,
+            },
+        )
+    assert refused.value.category == "approval_conflict"
+    after = store.load_checkpoint("expiry-check")
+    assert after.control.review_gate.accepted is False
+    assert after.control.review_gate.token == token
+    assert path.read_bytes() == before
+    assert len(provider.requests) == 1
+    assert runner.run_calls == 0
+
+
+def test_legacy_expired_review_keeps_the_single_pause_write(tmp_path, monkeypatch):
+    from lean_weave.workflow.lifecycle import ExecutionMode
+
+    clock = {"now": 1_700_000_000}
+    monkeypatch.setattr(lifecycle, "_review_now_seconds", lambda: clock["now"])
+    provider = MockLLMProvider([_plan_response(), _final()])
+    runner = ScriptedRunner([])
+    store = JsonCheckpointStore(tmp_path)
+    approval = _approval(tmp_path)
+    tools = WorkflowTools(approval, task_files=[], checks_ready=True)
+    fingerprint = "sha256:" + "f" * 64
+    orchestrator = MinimalWorkflowOrchestrator(
+        config=WorkflowConfig(),
+        llm_provider=provider,
+        context_provider=FakeContext(),
+        state_store=store,
+        verification_runner=runner,
+        tools=tools,
+        plan_policy=_policy(),
+        mode=ExecutionMode.REVIEW,
+        pinned_head="f" * 40,
+        baseline_fingerprint=lambda: fingerprint,
+    )
+    paused = orchestrator.run_feature("legacy-expiry", "edit a")
+    assert paused.interrupt["reason"] == "review_pending"
+    token = store.load_checkpoint("legacy-expiry").control.review_gate.token
+    writes = {"count": 0}
+    original_save = JsonCheckpointStore.save_checkpoint
+
+    def counting_save(self, state, control):
+        writes["count"] += 1
+        return original_save(self, state, control)
+
+    monkeypatch.setattr(JsonCheckpointStore, "save_checkpoint", counting_save)
+    clock["now"] += lifecycle.REVIEW_TOKEN_LIFETIME_SECONDS
+
+    expired = orchestrator.resume(
+        "legacy-expiry", {"kind": "approve_review", "token": token}
+    )
+    assert expired.stage is Stage.INTERRUPTED
+    assert expired.interrupt["reason"] == "review_expired"
+    assert writes["count"] == 1
+    after = store.load_checkpoint("legacy-expiry")
+    assert after.control.review_gate.accepted is False
+    assert after.control.review_gate.token == token
+    assert len(provider.requests) == 1
+    assert runner.run_calls == 0
+
+
+def test_review_publication_clock_failure_stops_after_planning(
+    tmp_path, monkeypatch
+):
+    from lean_weave.workflow.lifecycle import ExecutionMode
+
+    def unavailable() -> int:
+        raise DependencyUnavailable("review_clock_unavailable")
+
+    monkeypatch.setattr(lifecycle, "_review_now_seconds", unavailable)
+    provider = MockLLMProvider([_plan_response(), _final()])
+    runner = ScriptedRunner([])
+    store = JsonCheckpointStore(tmp_path)
+    approval = _approval(tmp_path)
+    tools = WorkflowTools(approval, task_files=[], checks_ready=True)
+    fingerprint = "sha256:" + "a" * 64
+    orchestrator = MinimalWorkflowOrchestrator(
+        config=WorkflowConfig(),
+        llm_provider=provider,
+        context_provider=FakeContext(),
+        state_store=store,
+        verification_runner=runner,
+        tools=tools,
+        plan_policy=_policy(),
+        mode=ExecutionMode.REVIEW,
+        pinned_head="a" * 40,
+        baseline_fingerprint=lambda: fingerprint,
+    )
+    failed = orchestrator.run_feature("clock-fail", "edit a")
+    assert failed.stage is Stage.FAILED
+    envelope = store.load_checkpoint("clock-fail")
+    assert envelope.control.review_gate is None
+    assert envelope.control.terminal_reason == "review_clock_unavailable"
+    assert len(envelope.control.closed_attempts) == 1
+    assert envelope.control.closed_attempts[0].stage == "plan"
+    assert len(provider.requests) == 1
+    assert provider.requests[0]["stage"] == "plan"
+    assert runner.run_calls == 0
+    assert (tmp_path / "ws" / "src" / "a.py").read_text(encoding="utf-8") == "value = 1\n"
+
+
+def test_accepted_review_continues_after_token_expiry(tmp_path, monkeypatch):
+    from lean_weave.workflow.lifecycle import ExecutionMode
+
+    clock = {"now": 1_700_000_000}
+    monkeypatch.setattr(lifecycle, "_review_now_seconds", lambda: clock["now"])
+    provider = MockLLMProvider([_plan_response(), _final()])
+    runner = ScriptedRunner([VerificationResult(status=VerificationStatus.PASS)])
+    store = JsonCheckpointStore(tmp_path)
+    approval = _approval(tmp_path)
+    tools = WorkflowTools(approval, task_files=[], checks_ready=True)
+    fingerprint = "sha256:" + "b" * 64
+    orchestrator = MinimalWorkflowOrchestrator(
+        config=WorkflowConfig(),
+        llm_provider=provider,
+        context_provider=FakeContext(),
+        state_store=store,
+        verification_runner=runner,
+        tools=tools,
+        plan_policy=_policy(),
+        mode=ExecutionMode.REVIEW,
+        pinned_head="b" * 40,
+        baseline_fingerprint=lambda: fingerprint,
+    )
+    paused = orchestrator.run_feature("accepted-expiry", "edit a")
+    assert paused.interrupt["reason"] == "review_pending"
+    token = store.load_checkpoint("accepted-expiry").control.review_gate.token
+    assert orchestrator._accept_review(
+        {"kind": "approve_review", "token": token}
+    )
+
+    clock["now"] += lifecycle.REVIEW_TOKEN_LIFETIME_SECONDS
+    done = orchestrator.resume("accepted-expiry")
+    assert done.stage is Stage.DONE
+    assert [request["stage"] for request in provider.requests] == [
+        "plan",
+        "implement",
+    ]
+    assert store.load_checkpoint("accepted-expiry").control.review_gate.accepted is True
 
 
 def test_review_gate_survives_accepted_crash_before_implement(tmp_path):

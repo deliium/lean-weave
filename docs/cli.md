@@ -35,7 +35,7 @@ uv run wl --config settings.yaml --log-level DEBUG --log-format json config show
 | `wl feature DESCRIPTION (--auto \| --review) [--worktree PATH]` | Start a feature inside an isolated linked worktree; `--worktree` adopts an existing clean checkout |
 | `wl status FEATURE` | Read-only workflow status, branch, changes, verification, usage, and next action |
 | `wl result FEATURE` | Read-only result view including bounded diff summary and terminal/archived state |
-| `wl resume FEATURE [--approve TOKEN]` | Resume an interrupted run or accept the outstanding review gate |
+| `wl resume FEATURE [--approve TOKEN]` | Resume an interrupted run or accept the outstanding review gate; review tokens expire 24 hours after issuance |
 | `wl cancel FEATURE` | Finalize an idle run or publish a durable cancellation request for an active run |
 | `wl mcp serve --workspace PATH [--operator-config PATH] [--allow-start] [--allow-resume] [--allow-cancel]` | Optional local MCP stdio adapter (requires the `mcp` extra); read-only unless grants are selected |
 | `wl mcp approve FEATURE_ID --workspace PATH --operator-config PATH` | Trusted foreground-terminal review decision; never an MCP tool |
@@ -397,6 +397,21 @@ potentially billable smoke test; doctor and feature commands never invoke it.
 Feature `status` / `result` / `resume` / `cancel` print stable `key=value` fields
 (`feature_id`, `status`, `stage`, `reason`, `verification`, `usage`,
 `next_action` as applicable). They are not a JSON API.
+
+A `--review` gate expires 24 hours after issuance on the UTC wall clock.
+`wl resume --approve` and `wl mcp approve` refuse an expired, old-format, or
+unreadable-clock token without dispatch; `wl status` and `wl result` then show
+`reason=review_expired` with `next_action=inspect`. The approval token/command
+are printed only while the gate is actionable and are sensitive operator
+surfaces. See [worktree-workflow.md](worktree-workflow.md) for operator-only
+handling, the cancel/inspect/fresh-start sequence, and uncertain-receipt
+recovery.
+
+`usage=...` and `wl stats` are token telemetry from the local journal, not a
+provider invoice. Native budgets are hard local admission under the trusted
+gateway, not a provider-side currency cap or in-flight stop. Cross-backend hard
+budget/stop control for OMP/Herdr is NO-GO for managed execution; see
+[v4-execution-contracts.md](v4-execution-contracts.md).
 
 Expected failures print safe errors without raw tracebacks. See
 [Benchmarks](benchmarks.md) for offline/live measurement tooling.

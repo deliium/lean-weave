@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+import lean_weave.workflow.lifecycle as lifecycle
 from lean_weave.cli.app import app
 from lean_weave.errors import GitOperationError, ProviderError
 from lean_weave.providers.mock import MockLLMProvider
@@ -183,6 +184,34 @@ def test_review_pause_plan_and_explicit_approval(tmp_path: Path, monkeypatch):
     assert done.exit_code == 0, done.stdout + done.stderr
     assert "status=success" in done.stdout
     assert [request["stage"] for request in provider.requests] == ["plan", "implement"]
+
+
+def test_review_expired_approval_is_rejected_without_dispatch(
+    tmp_path: Path, monkeypatch
+):
+    origin = _repo(tmp_path)
+    config = _config(tmp_path)
+    provider = MockLLMProvider([_plan(), _final()])
+    _inject(monkeypatch, origin, provider)
+    clock = {"now": 1_700_000_000}
+    monkeypatch.setattr(lifecycle, "_review_now_seconds", lambda: clock["now"])
+
+    paused = _invoke("--config", str(config), "feature", "edit a", "--review")
+    assert paused.exit_code == 0, paused.stdout + paused.stderr
+    feature_id = paused.stdout.split("feature_id=", 1)[1].splitlines()[0]
+    token = _token(paused.stdout)
+    assert [request["stage"] for request in provider.requests] == ["plan"]
+
+    clock["now"] += lifecycle.REVIEW_TOKEN_LIFETIME_SECONDS
+    expired = _invoke(
+        "--config", str(config), "resume", feature_id, "--approve", token
+    )
+    assert expired.exit_code == 0, expired.stdout + expired.stderr
+    assert "reason=review_expired" in expired.stdout
+    assert "next_action=inspect" in expired.stdout
+    assert "approve=" not in expired.stdout
+    assert "approval_token=" not in expired.stdout
+    assert [request["stage"] for request in provider.requests] == ["plan"]
 
 
 def test_review_stale_approval_after_file_edit_is_rejected(tmp_path: Path, monkeypatch):

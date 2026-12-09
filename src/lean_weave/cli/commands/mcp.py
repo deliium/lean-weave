@@ -29,6 +29,30 @@ class _AdapterLogFilter(logging.Filter):
         )
 
 
+_AMBIGUOUS_DECISION_CODES = frozenset(
+    {"state_unavailable", "operation_failed", "operation_uncertain", "not_found"}
+)
+
+
+def _report_approval_failure(code: str) -> None:
+    if code == "declined":
+        _fail("Approval declined; the pending review is unchanged.")
+    if code == "decision_result_display_failed":
+        _fail(
+            "The approval decision returned but its result could not be displayed; "
+            "inspect the feature status before acting again."
+        )
+    if code.startswith("service_"):
+        reason = code[len("service_") :]
+        if reason in _AMBIGUOUS_DECISION_CODES:
+            _fail(
+                f"MCP approval outcome could not be confirmed ({reason}); "
+                "inspect the feature status."
+            )
+        _fail(f"MCP approval refused ({reason}).")
+    _fail(f"MCP approval refused ({code}).")
+
+
 def _fail(message: str, code: int = ExitCode.ERROR) -> None:
     typer.echo(f"Error: {redact_console_message(message)}", err=True)
     raise typer.Exit(code)
@@ -97,9 +121,7 @@ def approve(
     try:
         status = run_approval(service, feature_id)
     except ApprovalError as exc:
-        if exc.code == "declined":
-            _fail("Approval declined; the pending review is unchanged.")
-        _fail(f"MCP approval refused ({exc.code}).")
+        _report_approval_failure(exc.code)
     typer.echo(
         f"status={status.status} reason={status.reason} "
         f"next_action={status.next_action}"

@@ -14,15 +14,23 @@ import time
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
 from lean_weave.adapters.mcp import approval
 from lean_weave.adapters.mcp.approval import ApprovalError
+from lean_weave.cli.app import app
 from lean_weave.integration import FeatureService, WorkspaceScope
 from lean_weave.providers.mock import MockLLMProvider
 from lean_weave.workflow.session import FeatureSession
 from lean_weave.workflow.state import JsonCheckpointStore
 
-from tests.integration.support import make_config, make_parser, make_repo, plan_response
+from tests.integration.support import (
+    final_response,
+    make_config,
+    make_parser,
+    make_repo,
+    plan_response,
+)
 
 REPO_ROOT = Path(__file__).parents[3]
 CHILD = Path(__file__).with_name("_approval_child.py")
@@ -55,6 +63,16 @@ def _gate(repo: Path, feature_id: str):
         Path(record.worktree_root), state_dir=record.state_dir
     ).load_checkpoint(feature_id)
     return envelope.control.review_gate
+
+
+def _checkpoint_path(repo: Path, feature_id: str) -> Path:
+    record = FeatureSession(source_cwd=repo)._manager.lookup(feature_id)
+    return (
+        Path(record.worktree_root)
+        / record.state_dir
+        / "workflow"
+        / f"{feature_id}.json"
+    )
 
 
 def _accepted(repo: Path, feature_id: str) -> bool:
@@ -281,6 +299,166 @@ def test_stale_plan_binding_after_display_fails_closed(tmp_path: Path):
         assert _accepted(repo, feature_id) is False
     finally:
         _kill(pid)
+
+
+def test_pty_expired_decision_is_refused_before_dispatch(tmp_path: Path):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+    feature_id = _review_feature(repo, config)
+    env = _env(repo, config, feature_id)
+    env["LW_TEST_APPROVAL_EXPIRE_AFTER_CONFIRM"] = "1"
+    pid, master = _spawn(env)
+    try:
+        _read_until(master, b"to accept:")
+        checkpoint = _checkpoint_path(repo, feature_id)
+        before = checkpoint.read_bytes()
+        os.write(master, f"approve {feature_id}\n".encode())
+        output = _read_until(
+            master, b"APPROVAL_ERROR:service_approval_conflict"
+        )
+        status = _wait(pid)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 1
+        assert b"APPROVAL_OK" not in output
+        assert _accepted(repo, feature_id) is False
+        gate = _gate(repo, feature_id)
+        assert gate is not None and gate.token
+        assert checkpoint.read_bytes() == before
+    finally:
+        _kill(pid)
+
+
+class _CountingService:
+    def __init__(self, inner: FeatureService) -> None:
+        self._inner = inner
+        self.decisions = 0
+
+    def review_challenge(self, request):
+        return self._inner.review_challenge(request)
+
+    def decide_review(self, request):
+        self.decisions += 1
+        return self._inner.decide_review(request)
+
+
+def _trusted_path(monkeypatch, writes, *, fail_at: int | None = None):
+    descriptor = {"fd": -1}
+
+    def fake_open() -> int:
+        descriptor["fd"] = os.open(os.devnull, os.O_RDWR)
+        return descriptor["fd"]
+
+    def fake_write(fd: int, text: str) -> None:
+        writes["count"] += 1
+        if fail_at is not None and writes["count"] == fail_at:
+            raise ApprovalError("display_failed")
+
+    monkeypatch.setattr(approval, "_open_tty", fake_open)
+    monkeypatch.setattr(approval, "_require_foreground", lambda fd: None)
+    monkeypatch.setattr(approval, "_flush_input", lambda fd: None)
+    monkeypatch.setattr(approval, "_write_all", fake_write)
+    monkeypatch.setattr(
+        approval, "read_confirmation", lambda fd, feature_id: True
+    )
+
+
+def test_final_receipt_display_failure_consumes_once(
+    tmp_path: Path, monkeypatch
+):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+    feature_id = _review_feature(repo, config)
+    inner = FeatureService(
+        WorkspaceScope(repo, ALL, config),
+        llm_provider=MockLLMProvider([final_response()]),
+    )
+    service = _CountingService(inner)
+    writes = {"count": 0}
+    _trusted_path(monkeypatch, writes, fail_at=3)
+
+    with pytest.raises(ApprovalError) as failed:
+        approval.run_approval(service, feature_id)
+    assert failed.value.code == "decision_result_display_failed"
+    assert service.decisions == 1
+    assert writes["count"] == 3
+    assert _accepted(repo, feature_id) is True
+
+
+def test_pre_decision_display_failure_sends_no_decision(
+    tmp_path: Path, monkeypatch
+):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+    feature_id = _review_feature(repo, config)
+    inner = FeatureService(
+        WorkspaceScope(repo, ALL, config),
+        llm_provider=MockLLMProvider([final_response()]),
+    )
+    service = _CountingService(inner)
+    writes = {"count": 0}
+    _trusted_path(monkeypatch, writes, fail_at=1)
+
+    with pytest.raises(ApprovalError) as failed:
+        approval.run_approval(service, feature_id)
+    assert failed.value.code == "display_failed"
+    assert service.decisions == 0
+    assert _accepted(repo, feature_id) is False
+
+
+def test_approve_cli_reports_receipt_failure_for_inspection(
+    tmp_path: Path, monkeypatch
+):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+
+    def fail(service, feature_id):
+        raise ApprovalError("decision_result_display_failed")
+
+    monkeypatch.setattr(approval, "run_approval", fail)
+    result = CliRunner().invoke(
+        app,
+        [
+            "mcp",
+            "approve",
+            FEATURE_ID,
+            "--workspace",
+            str(repo),
+            "--operator-config",
+            str(config),
+        ],
+    )
+    combined = result.stdout + result.stderr
+    assert result.exit_code == 1
+    assert "refused" not in combined.lower()
+    assert "could not be displayed" in combined
+    assert "inspect the feature status" in combined
+
+
+def test_approve_cli_reports_unconfirmed_outcome(
+    tmp_path: Path, monkeypatch
+):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+
+    def fail(service, feature_id):
+        raise ApprovalError("service_operation_uncertain")
+
+    monkeypatch.setattr(approval, "run_approval", fail)
+    result = CliRunner().invoke(
+        app,
+        [
+            "mcp",
+            "approve",
+            FEATURE_ID,
+            "--workspace",
+            str(repo),
+            "--operator-config",
+            str(config),
+        ],
+    )
+    combined = result.stdout + result.stderr
+    assert result.exit_code == 1
+    assert "could not be confirmed (operation_uncertain)" in combined
+    assert "inspect the feature status" in combined
 
 
 def test_foreground_and_flush_helpers_fail_closed(monkeypatch):

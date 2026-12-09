@@ -260,6 +260,71 @@ def test_review_pause_reports_review_before_pause_checkpoint(tmp_path: Path):
     assert challenge.plan_digest.startswith("sha256:")
 
 
+def test_publication_before_pause_checkpoint_projects_expiry(
+    tmp_path: Path, monkeypatch
+):
+    import lean_weave.workflow.lifecycle as lifecycle
+    from lean_weave.workflow.orchestrator import MinimalWorkflowOrchestrator
+    from lean_weave.workflow.state import EffectKind, PendingEffect
+
+    repo = make_repo(tmp_path)
+    parser = make_parser(tmp_path)
+    config = make_config(tmp_path, parser)
+    clock = {"now": 1_700_000_000}
+    monkeypatch.setattr(lifecycle, "_review_now_seconds", lambda: clock["now"])
+    provider = MockLLMProvider([plan_response()])
+    session = FeatureSession(source_cwd=repo, llm_provider=provider)
+
+    class StopAfterPause(RuntimeError):
+        pass
+
+    original = MinimalWorkflowOrchestrator._interrupt
+
+    def stop(self, reason: str, *, effect=None):
+        if reason == "review_pending":
+            raise StopAfterPause()
+        return original(self, reason, effect=effect)
+
+    monkeypatch.setattr(MinimalWorkflowOrchestrator, "_interrupt", stop)
+    with pytest.raises(StopAfterPause):
+        session.start("edit a", mode="review", config_path=config)
+    monkeypatch.setattr(MinimalWorkflowOrchestrator, "_interrupt", original)
+
+    ids = registry.list_routing_ids(repo / ".git")
+    assert len(ids) == 1
+    feature_id = ids[0]
+    service = _service(repo, permissions=("read", "approve"))
+    fresh = service.status({"feature_id": feature_id})
+    assert fresh.reason == "review_pending"
+    assert fresh.next_action == "review"
+    assert service.review_challenge({"feature_id": feature_id}).token
+
+    clock["now"] += lifecycle.REVIEW_TOKEN_LIFETIME_SECONDS
+    expired = service.status({"feature_id": feature_id})
+    assert expired.reason == "review_pending"
+    assert expired.next_action == "inspect"
+    with pytest.raises(ServiceError) as refused:
+        service.review_challenge({"feature_id": feature_id})
+    assert refused.value.code == "review_unavailable"
+
+    record = session._manager.lookup(feature_id)
+    store = JsonCheckpointStore(
+        Path(record.worktree_root), state_dir=record.state_dir
+    )
+    envelope = store.load_checkpoint(feature_id)
+    envelope.control.pending_effect = PendingEffect(
+        kind=EffectKind.PATCH, operation_id="op-1"
+    )
+    store.save_checkpoint(envelope.state, envelope.control)
+    unsafe = service.status({"feature_id": feature_id})
+    assert unsafe.reason == "inspection_required"
+    assert unsafe.next_action == "inspect"
+    with pytest.raises(ServiceError) as inspection:
+        service.review_challenge({"feature_id": feature_id})
+    assert inspection.value.code == "inspection_required"
+    assert len(provider.requests) == 1
+
+
 def test_sibling_checkout_cannot_invoke_read_control_or_review_operations(
     tmp_path: Path,
 ):

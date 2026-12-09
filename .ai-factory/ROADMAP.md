@@ -15,6 +15,7 @@
 - [x] **End-to-end MVP feature loop** — Offline CLI/worktree acceptance and token baseline corpus (live DeepSeek capture optional; see `docs/mvp1-readiness.md`)
 - [x] **V2 - Context Intelligence** — Persistent incremental code index and compact repository maps (`wl index` / `wl map`); optional indexed context preview; no embeddings or LangGraph
 - [ ] **V3 - Client Integration** — Client-neutral `FeatureService` and optional local MCP stdio adapter with terminal approval delivered (v3-02, v3-03); OpenCode client delivered (v3-04); JetBrains Air in PyCharm documented with live Air **NOT VERIFIED** (v3-05); no second orchestrator, provider loop, or durable jobs
+- [ ] **V4 - Agent Execution Interoperability** — Client-neutral execution contracts (v4-01) plus native recovery and human-control hardening (v4-03, v4-04) delivered and locally verified; OMP adapter (v4-02), Herdr runtime adapter (v4-05) and cross-backend hard-budget/stop runtime recorded as **NO-GO** for managed execution; no second orchestrator, state store, ledger, or provider loop
 - [ ] **Hardening** — Prompt-injection allowlists, executor path canonicalization, git-present isolation when `.git` exists
 - [ ] **Optional LangGraph revisit** — Only if HITL/branching complexity justifies ADR-002 revisit
 

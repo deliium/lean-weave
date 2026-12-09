@@ -165,6 +165,17 @@ status = service.decide_review(
 - Approval is single-use and is consumed durably before any implementation
   effect. Replays, stale digests, changed files/authority/HEAD/baseline, or a
   durable cancel refuse with `approval_conflict`.
+- A pending gate lives for 24 hours from issuance on the UTC wall clock. An
+  expired or old-format token, a clock read failure, or a clock before issuance
+  is `review_unavailable` for a challenge and `approval_conflict` for a strict
+  decision; nothing is consumed, persisted as a decision, or dispatched.
+  Status then reports `interrupted / review_pending / inspect` rather than
+  `review`. Reading status never refreshes or extends a gate.
+- Expiry does not cancel the feature. Use `cancel` to settle the old review and
+  start a fresh review run only when the operator still wants the work. Wall
+  clock rollback into the original window can make an unconsumed gate appear
+  fresh again; after a known discontinuity cancel and inspect instead of
+  reusing it.
 - A challenge is issued only for a READY, nonterminal review-mode run with an
   unaccepted gate. Archived, tombstoned, terminal, non-review-mode, missing, or
   consumed gates are `review_unavailable`.
@@ -180,7 +191,11 @@ status = service.decide_review(
   Declining a feature uses `cancel` with the separate `cancel` permission, not an
   implicit negative review vote.
 - Legacy CLI `wl resume --approve <token>` keeps the existing gate and binding
-  behavior. The strict digest precondition is opt-in to this API.
+  behavior and the same 24-hour expiry; an expired local gate is reported as
+  `review_expired / inspect`. The strict digest precondition, presentation
+  guarantees, and host-owned scope apply only to this API path. The legacy local
+  CLI does not authenticate the operator and its stdout/argv are sensitive
+  operator surfaces that agent tooling must not scrape.
 
 ## Resume and cancel
 
@@ -189,9 +204,16 @@ status = service.resume({"feature_id": feature_id})
 status = service.cancel({"feature_id": feature_id})
 ```
 
-- `resume` never accepts approval fields. A healthy pending review returns
-  `interrupted / review_pending / review` without dispatch or gate mutation.
-  Terminal or archived runs return their stored status without config.
+- `resume` never accepts approval fields. A healthy, unexpired pending review
+  returns `interrupted / review_pending / review` without dispatch or gate
+  mutation. An expired or unreadable-clock gate returns
+  `interrupted / review_pending / inspect` without dispatch, reissue, or gate
+  mutation. Terminal or archived runs return their stored status without config.
+- If a decision call cannot confirm its result (`state_unavailable`,
+  `operation_failed`, `operation_uncertain`, `not_found`, including a final
+  status read failure) inspect status by feature ID; do not submit the decision
+  again. A returned decision whose receipt could not be displayed was already
+  applied: inspect rather than infer that it was refused.
 - A committed patch whose workflow acknowledgement could not be saved is an
   `inspection_required` case even when the worktree bytes already changed. The
   checkpoint retains the original pending or applied effect identity; `resume`

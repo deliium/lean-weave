@@ -159,12 +159,20 @@ def run_approval(service: Any, feature_id: str) -> FeatureStatus:
         except ServiceError as exc:
             log.warning("[Mcp.approval] outcome=refused stage=decision")
             raise ApprovalError(f"service_{exc.code}") from None
-        _write_all(
-            fd,
-            "\n"
-            f"status={status.status} reason={status.reason} "
-            f"next_action={status.next_action}\n",
-        )
+        try:
+            _write_all(
+                fd,
+                "\n"
+                f"status={status.status} reason={status.reason} "
+                f"next_action={status.next_action}\n",
+            )
+        except ApprovalError as exc:
+            if exc.code != "display_failed":
+                raise
+            log.warning(
+                "[Mcp.approval] outcome=decision_result_display_failed"
+            )
+            raise ApprovalError("decision_result_display_failed") from None
         log.info("[Mcp.approval] outcome=decided")
         return status
     finally:

@@ -7,8 +7,9 @@ from pathlib import Path
 
 import pytest
 
+import lean_weave.workflow.lifecycle as lifecycle
 from lean_weave.config.loader import MAX_SCOPED_CONFIG_BYTES, load_config
-from lean_weave.errors import ConfigError
+from lean_weave.errors import ConfigError, ProviderError
 from lean_weave.providers.mock import MockLLMProvider
 from lean_weave.schemas import SCHEMA_VERSION, TokenUsage, VerificationResult, VerificationStatus
 from lean_weave.workflow.session import FeatureSession
@@ -189,6 +190,58 @@ def test_review_rejects_file_edits_made_after_pause(tmp_path: Path):
     assert stale.reason == "stale_baseline"
     assert [request["stage"] for request in provider.requests] == ["plan"]
     assert (worktree / "src" / "a.py").read_text(encoding="utf-8") == "TAMPERED\n"
+
+
+def test_expired_review_projects_local_inspection_without_token(
+    tmp_path: Path, monkeypatch
+):
+    origin = _repo(tmp_path)
+    parser = _parser(tmp_path)
+    config = _operator_config(tmp_path, parser)
+    clock = {"now": 1_700_000_000}
+    monkeypatch.setattr(lifecycle, "_review_now_seconds", lambda: clock["now"])
+    provider = MockLLMProvider([_plan_response()])
+    session = FeatureSession(source_cwd=origin, llm_provider=provider)
+    paused = session.start("edit a", mode="review", config_path=config)
+    assert paused.approval_token
+
+    clock["now"] += lifecycle.REVIEW_TOKEN_LIFETIME_SECONDS
+    status = session.status(paused.feature_id)
+    assert status.status == "interrupted"
+    assert status.reason == "review_expired"
+    assert status.next_action == "inspect"
+    assert status.approval_token is None
+    assert status.approval_command is None
+
+    plain = session.resume(paused.feature_id, config_path=config)
+    assert plain.reason == "review_expired"
+    assert plain.next_action == "inspect"
+    assert plain.approval_token is None
+    assert len(provider.requests) == 1
+
+
+def test_resume_projection_uses_consumed_gate_after_interrupt(tmp_path: Path):
+    origin = _repo(tmp_path)
+    parser = _parser(tmp_path)
+    config = _operator_config(tmp_path, parser)
+    provider = MockLLMProvider([_plan_response(), ProviderError("offline")])
+    session = FeatureSession(source_cwd=origin, llm_provider=provider)
+    paused = session.start("edit a", mode="review", config_path=config)
+    token = paused.approval_token
+    assert token
+
+    interrupted = session.resume(
+        paused.feature_id,
+        config_path=config,
+        approve_token=token,
+    )
+    assert interrupted.status == "interrupted"
+    assert interrupted.reason == "provider_error"
+    assert interrupted.next_action == "resume"
+    assert interrupted.approval_token is None
+    assert interrupted.approval_command is None
+    assert interrupted.plan_digest
+    assert len(provider.requests) == 2
 
 
 def test_custom_state_dir_is_frozen_and_terminal_resume_works(tmp_path: Path):

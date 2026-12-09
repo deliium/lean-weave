@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from lean_weave.errors import StateError
+import lean_weave.workflow.lifecycle as lifecycle
+from lean_weave.errors import DependencyUnavailable, StateError
 from lean_weave.integration import FeatureService, ReviewDecisionRequest, ServiceError, WorkspaceScope
 from lean_weave.integration.service import candidate_feature_id, request_digest
 from lean_weave.providers.mock import MockLLMProvider
@@ -19,7 +20,7 @@ from lean_weave.schemas import (
     Stage,
     TokenCounters,
 )
-from lean_weave.workflow.lifecycle import plan_digest
+from lean_weave.workflow.lifecycle import plan_digest, token_hash
 from lean_weave.workflow.session import FeatureSession
 from lean_weave.workflow.state import (
     ControlRecord,
@@ -47,10 +48,10 @@ def _service(repo: Path, config: Path | None, provider=None, perms=ALL) -> Featu
     )
 
 
-def _start_review(repo: Path, config: Path, *, plan=None):
+def _start_review(repo: Path, config: Path, *, plan=None, key: str = KEY):
     provider = MockLLMProvider([plan or plan_response()])
     result = _service(repo, config, provider).start(
-        {"description": "edit a", "mode": "review", "idempotency_key": KEY}
+        {"description": "edit a", "mode": "review", "idempotency_key": key}
     )
     assert result.feature.status == "interrupted"
     return result.feature, provider, result.feature.feature_id
@@ -175,6 +176,204 @@ def test_stale_digest_wrong_token_and_tampering_never_continue(
         )
     assert tampered.value.code == "approval_conflict"
     assert len(provider.requests) == 1
+
+
+def _decision(feature_id: str, challenge, *, token=None, digest=None) -> dict:
+    if isinstance(challenge, dict):
+        base_digest = challenge["plan_digest"]
+        base_token = challenge["token"]
+    else:
+        base_digest = challenge.plan_digest
+        base_token = challenge.token
+    return {
+        "feature_id": feature_id,
+        "decision": "approve",
+        "plan_digest": digest or base_digest,
+        "token": token or base_token,
+    }
+
+
+def test_review_gate_expiry_boundary_and_zero_effect_refusal(
+    tmp_path: Path, monkeypatch
+):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+    clock = {"now": 1_700_000_000}
+    monkeypatch.setattr(lifecycle, "_review_now_seconds", lambda: clock["now"])
+    _feature, provider, feature_id = _start_review(repo, config)
+    token = _gate_token(repo, feature_id)
+    assert token.startswith("v1.")
+    checkpoint = _checkpoint_path(repo, feature_id)
+    before = checkpoint.read_bytes()
+    service = _service(repo, config, MockLLMProvider([final_response()]))
+
+    clock["now"] += lifecycle.REVIEW_TOKEN_LIFETIME_SECONDS - 1
+    challenge = service.review_challenge({"feature_id": feature_id})
+    assert challenge.token == token
+    assert service.status({"feature_id": feature_id}).next_action == "review"
+
+    clock["now"] += 1  # now == issued_at + lifetime
+    status = service.status({"feature_id": feature_id})
+    assert status.status == "interrupted"
+    assert status.reason == "review_pending"
+    assert status.next_action == "inspect"
+    with pytest.raises(ServiceError) as challenge_refused:
+        service.review_challenge({"feature_id": feature_id})
+    assert challenge_refused.value.code == "review_unavailable"
+    with pytest.raises(ServiceError) as decision_refused:
+        service.decide_review(_decision(feature_id, challenge))
+    assert decision_refused.value.code == "approval_conflict"
+    assert checkpoint.read_bytes() == before
+    assert _gate_token(repo, feature_id) == token
+    assert len(provider.requests) == 1
+
+
+@pytest.mark.parametrize("failure", ["before_issuance", "clock_unavailable"])
+def test_review_gate_fails_closed_on_clock_failure(
+    tmp_path: Path, monkeypatch, failure: str
+):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+    clock = {"now": 1_700_000_000}
+    monkeypatch.setattr(lifecycle, "_review_now_seconds", lambda: clock["now"])
+    _feature, provider, feature_id = _start_review(repo, config)
+    challenge = _service(repo, config).review_challenge({"feature_id": feature_id})
+    checkpoint = _checkpoint_path(repo, feature_id)
+    before = checkpoint.read_bytes()
+
+    if failure == "before_issuance":
+        clock["now"] = 1_699_999_999
+    else:
+
+        def unavailable() -> int:
+            raise DependencyUnavailable("review_clock_unavailable")
+
+        monkeypatch.setattr(lifecycle, "_review_now_seconds", unavailable)
+
+    status = _service(repo, config).status({"feature_id": feature_id})
+    assert status.reason == "review_pending"
+    assert status.next_action == "inspect"
+    with pytest.raises(ServiceError) as challenge_refused:
+        _service(repo, config).review_challenge({"feature_id": feature_id})
+    assert challenge_refused.value.code == "review_unavailable"
+    with pytest.raises(ServiceError) as decision_refused:
+        _service(repo, config).decide_review(_decision(feature_id, challenge))
+    assert decision_refused.value.code == "approval_conflict"
+    assert checkpoint.read_bytes() == before
+    assert len(provider.requests) == 1
+
+
+def test_old_format_pending_token_is_never_fresh(tmp_path: Path, monkeypatch):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+    monkeypatch.setattr(
+        lifecycle, "_review_now_seconds", lambda: 1_700_000_000
+    )
+    _feature, provider, feature_id = _start_review(repo, config)
+    record = FeatureSession(source_cwd=repo)._manager.lookup(feature_id)
+    store = JsonCheckpointStore(
+        Path(record.worktree_root), state_dir=record.state_dir
+    )
+    envelope = store.load_checkpoint(feature_id)
+    assert envelope.control.review_gate is not None
+    legacy = "c" * 32
+    envelope.control.review_gate.token = legacy
+    envelope.control.review_gate.token_hash = token_hash(legacy)
+    envelope.control.review_gate.plan_digest = plan_digest(envelope.state.plan)
+    store.save_checkpoint(envelope.state, envelope.control)
+    checkpoint = _checkpoint_path(repo, feature_id)
+    before = checkpoint.read_bytes()
+    challenge = {
+        "plan_digest": envelope.control.review_gate.plan_digest,
+        "token": legacy,
+    }
+
+    status = _service(repo, config).status({"feature_id": feature_id})
+    assert status.reason == "review_pending"
+    assert status.next_action == "inspect"
+    with pytest.raises(ServiceError) as refused:
+        _service(repo, config).review_challenge({"feature_id": feature_id})
+    assert refused.value.code == "review_unavailable"
+    with pytest.raises(ServiceError) as decision_refused:
+        _service(repo, config).decide_review(
+            _decision(feature_id, challenge)
+        )
+    assert decision_refused.value.code == "approval_conflict"
+    assert checkpoint.read_bytes() == before
+    assert len(provider.requests) == 1
+
+
+def test_cross_worktree_nonce_and_digest_consume_neither_gate(
+    tmp_path: Path, monkeypatch
+):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+    monkeypatch.setattr(
+        lifecycle, "_review_now_seconds", lambda: 1_700_000_000
+    )
+    first, _provider_a, feature_a = _start_review(repo, config, key="a" * 16)
+    second, _provider_b, feature_b = _start_review(repo, config, key="b" * 16)
+    assert first.feature_id != second.feature_id
+    service = _service(repo, config)
+    challenge_a = service.review_challenge({"feature_id": feature_a})
+    challenge_b = service.review_challenge({"feature_id": feature_b})
+    bytes_a = _checkpoint_path(repo, feature_a).read_bytes()
+    bytes_b = _checkpoint_path(repo, feature_b).read_bytes()
+
+    with pytest.raises(ServiceError) as cross_a:
+        service.decide_review(
+            _decision(
+                feature_b,
+                challenge_a,
+                token=challenge_a.token,
+                digest=challenge_b.plan_digest,
+            )
+        )
+    assert cross_a.value.code == "approval_conflict"
+    with pytest.raises(ServiceError) as cross_b:
+        service.decide_review(
+            _decision(
+                feature_a,
+                challenge_b,
+                token=challenge_b.token,
+                digest=challenge_a.plan_digest,
+            )
+        )
+    assert cross_b.value.code == "approval_conflict"
+    assert _checkpoint_path(repo, feature_a).read_bytes() == bytes_a
+    assert _checkpoint_path(repo, feature_b).read_bytes() == bytes_b
+
+    done = _service(
+        repo, config, MockLLMProvider([final_response()])
+    ).decide_review(_decision(feature_a, challenge_a))
+    assert done.status == "success"
+    assert _gate_token(repo, feature_b) == challenge_b.token
+
+
+def test_publication_clock_failure_keeps_planning_attempt_without_gate(
+    tmp_path: Path, monkeypatch
+):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+    provider = MockLLMProvider([plan_response()])
+
+    def unavailable() -> int:
+        raise DependencyUnavailable("review_clock_unavailable")
+
+    monkeypatch.setattr(lifecycle, "_review_now_seconds", unavailable)
+    started = _service(repo, config, provider).start(
+        {"description": "edit a", "mode": "review", "idempotency_key": KEY}
+    )
+    feature = started.feature
+    assert feature.status == "failed"
+    assert len(provider.requests) == 1
+    record = FeatureSession(source_cwd=repo)._manager.lookup(feature.feature_id)
+    envelope = JsonCheckpointStore(
+        Path(record.worktree_root), state_dir=record.state_dir
+    ).load_checkpoint(feature.feature_id)
+    assert envelope.state.stage is Stage.FAILED
+    assert envelope.control.review_gate is None
+    assert envelope.control.terminal_reason == "review_clock_unavailable"
 
 
 def test_challenge_tracks_task_description_and_effective_testing(tmp_path: Path):

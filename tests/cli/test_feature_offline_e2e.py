@@ -32,10 +32,12 @@ from benchmarks.offline import (
     worktree_for,
 )
 import lean_weave.context.provider as context_provider_module
+import lean_weave.workflow.lifecycle as lifecycle
 from lean_weave.code_index import CodeIndex
 from lean_weave.code_index.sqlite_store import SqliteIndexStore
 from lean_weave.config import init_config
 from lean_weave.context.provider import DeterministicContextProvider
+from lean_weave.workflow.state import JsonCheckpointStore
 
 
 def _snapshot_origin(origin: Path) -> dict[str, object]:
@@ -169,6 +171,60 @@ def test_review_persists_plan_without_patch_until_approve(tmp_path: Path, monkey
     assert parse_view(done.stdout)["status"] == "success"
     assert continue_transport.send_count == 2
     assert "Hello" in (worktree / "src" / "greeter.py").read_text(encoding="utf-8")
+
+
+def test_expired_review_checkpoint_projects_inspect_without_token(
+    tmp_path: Path, monkeypatch
+):
+    case = prepare_case("single_file_feature", tmp_path)
+    transport = ScriptedTransport(review_plan_only_script(case.manifest))
+    install_gateway_transport(monkeypatch, transport)
+    bind_feature_session(monkeypatch, case.origin)
+    paused = invoke_cli(
+        "--config",
+        str(case.config_path),
+        "feature",
+        case.manifest.request,
+        "--review",
+    )
+    assert paused.exit_code == 0, paused.stdout + paused.stderr
+    view = parse_view(paused.stdout)
+    assert view["reason"] == "review_pending"
+    feature_id = view["feature_id"]
+    issued_token = approval_token(paused.stdout)
+    assert issued_token.startswith("v1.")
+    worktree = worktree_for(case.origin, feature_id)
+    store = JsonCheckpointStore(worktree)
+    envelope = store.load_checkpoint(feature_id)
+    gate = envelope.control.review_gate
+    assert gate is not None
+    historical = 1_600_000_000
+    expired_token = f"v1.{historical:016x}.{'d' * 32}"
+    gate.token = expired_token
+    gate.token_hash = lifecycle.token_hash(expired_token)
+    store.save_checkpoint(envelope.state, envelope.control)
+    checkpoint = next((worktree / ".lean-weave" / "workflow").glob("*.json"))
+    before = checkpoint.read_bytes()
+
+    status = run_installed(
+        "--config", str(case.config_path), "status", feature_id, cwd=case.origin
+    )
+    assert status.returncode == 0, status.stdout + status.stderr
+    assert "reason=review_expired" in status.stdout
+    assert "next_action=inspect" in status.stdout
+    assert "approve=" not in status.stdout
+    assert "approval_token=" not in status.stdout
+    assert expired_token not in status.stdout
+
+    outcome = run_installed(
+        "--config", str(case.config_path), "result", feature_id, cwd=case.origin
+    )
+    assert outcome.returncode == 0, outcome.stdout + outcome.stderr
+    assert "reason=review_expired" in outcome.stdout
+    assert "next_action=inspect" in outcome.stdout
+    assert "approval_token=" not in outcome.stdout
+    assert expired_token not in outcome.stdout
+    assert checkpoint.read_bytes() == before
 
 
 def test_plan_rejection_out_of_policy_and_bad_dependency(tmp_path: Path, monkeypatch):

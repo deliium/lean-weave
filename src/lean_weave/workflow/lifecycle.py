@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from enum import Enum
@@ -17,6 +19,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from lean_weave.errors import DependencyUnavailable
 from lean_weave.logging_setup import get_logger
 from lean_weave.schemas import FeaturePlan, ImplementationTask, Stage
 from lean_weave.workflow.planning import PlanPolicy
@@ -205,8 +208,59 @@ def binding_digest(
     return digest_bytes(payload)
 
 
-def new_review_token() -> str:
-    return secrets.token_hex(16)
+REVIEW_TOKEN_LIFETIME_SECONDS = 86_400
+REVIEW_CLOCK_UNAVAILABLE = "review_clock_unavailable"
+
+_REVIEW_TOKEN_PATTERN = re.compile(r"v1\.([0-9a-f]{16})\.([0-9a-f]{32})\Z")
+_REVIEW_MAX_SECONDS = (1 << 64) - 1
+
+
+def _review_now_seconds() -> int:
+    """Read whole UTC seconds for review-token issuance and freshness.
+
+    The wall clock is a private seam so tests can cross the expiry boundary
+    without sleeping. A failed or out-of-range read is a dependency failure.
+    """
+
+    try:
+        value = time.time_ns() // 1_000_000_000
+    except (OverflowError, OSError, ValueError) as exc:
+        raise DependencyUnavailable(REVIEW_CLOCK_UNAVAILABLE) from exc
+    if not isinstance(value, int) or value < 0 or value > _REVIEW_MAX_SECONDS:
+        raise DependencyUnavailable(REVIEW_CLOCK_UNAVAILABLE)
+    return value
+
+
+def new_review_token(issued_at: int) -> str:
+    if (
+        not isinstance(issued_at, int)
+        or issued_at < 0
+        or issued_at > _REVIEW_MAX_SECONDS
+    ):
+        raise DependencyUnavailable(REVIEW_CLOCK_UNAVAILABLE)
+    return f"v1.{issued_at:016x}.{secrets.token_hex(16)}"
+
+
+def review_token_is_fresh(token: str | None) -> bool:
+    """Return True only for a versioned token inside its UTC lifetime.
+
+    Old-format tokens, malformed values, a clock before issuance and clock
+    read failures all fail closed. A clock rollback into the original window
+    can make an unconsumed token look fresh again; there is no anti-rollback
+    store.
+    """
+
+    if not isinstance(token, str):
+        return False
+    match = _REVIEW_TOKEN_PATTERN.fullmatch(token)
+    if match is None:
+        return False
+    try:
+        issued_at = int(match.group(1), 16)
+        now = _review_now_seconds()
+    except (DependencyUnavailable, ValueError):
+        return False
+    return issued_at <= now < issued_at + REVIEW_TOKEN_LIFETIME_SECONDS
 
 
 def token_hash(token: str) -> str:
@@ -223,7 +277,7 @@ def publish_review_gate(
     baseline_fingerprint: str,
     extra: Mapping[str, str] | None = None,
 ) -> ReviewGate:
-    token = new_review_token()
+    token = new_review_token(_review_now_seconds())
     gate = ReviewGate(
         plan_digest=plan_digest(plan),
         binding_digest=binding_digest(
@@ -262,9 +316,12 @@ def validate_review_approval(
     if gate.accepted:
         log.warning("[Workflow.lifecycle] outcome=review_already_accepted")
         return "review_already_accepted"
-    if token_hash(token) != gate.token_hash:
+    if not secrets.compare_digest(token_hash(token), gate.token_hash):
         log.warning("[Workflow.lifecycle] outcome=invalid_review_token")
         return "invalid_review_token"
+    if not review_token_is_fresh(token):
+        log.warning("[Workflow.lifecycle] outcome=review_expired")
+        return "review_expired"
     current_plan = plan_digest(plan)
     if current_plan != gate.plan_digest:
         log.warning("[Workflow.lifecycle] outcome=stale_plan")
