@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from benchmarks.offline import prepare_case
+from benchmarks.offline import journal_for, prepare_case, worktree_for
 from lean_weave.integration import FeatureService, WorkspaceScope
 from lean_weave.providers.mock import MockLLMProvider
 from lean_weave.workflow.session import FeatureSession
@@ -660,6 +660,7 @@ def test_opencode_complete_workflow_parity_and_host_overhead(tmp_path: Path):
         "sends": serve["sends"] + approve["sends"],
         "planned_sends": serve["planned_sends"] + approve["planned_sends"],
         "patch_targets": serve["patch_targets"] + approve["patch_targets"],
+        "send_labels": serve["send_labels"] + approve["send_labels"],
         "coverage": serve["coverage"] + approve["coverage"],
     }
     direct_evidence, mcp_evidence = _assert_matched_arm(
@@ -725,11 +726,29 @@ def test_opencode_complete_workflow_parity_and_host_overhead(tmp_path: Path):
         status_provider,
         tmp_path / "opencode-post-approval",
     )
+    routed_before = _routing_ids(host_case.origin)
+    worktree = worktree_for(host_case.origin, feature_id)
+    journal = journal_for(worktree)
+    journal_before = journal.journal_path.read_bytes()
+    checkpoints_before = {
+        path.name: path.read_bytes()
+        for path in sorted((worktree / ".lean-weave" / "workflow").glob("*.json"))
+    }
+    attempts_before = journal.reporting_snapshot(feature_id).attempts
     try:
         read_host.start()
         read_events, _ = read_host.run("Inspect the completed feature")
     finally:
         read_host.close()
+    assert _routing_ids(host_case.origin) == routed_before
+    assert journal.journal_path.read_bytes() == journal_before
+    assert {
+        path.name: path.read_bytes()
+        for path in sorted((worktree / ".lean-weave" / "workflow").glob("*.json"))
+    } == checkpoints_before
+    snapshot = journal.reporting_snapshot(feature_id)
+    assert snapshot.attempts == attempts_before
+    assert snapshot.unresolved_charge == 0
     read_outputs = _tool_outputs(read_events)
     status_payload = json.loads(
         next(
@@ -761,9 +780,6 @@ def test_opencode_complete_workflow_parity_and_host_overhead(tmp_path: Path):
     assert path in {"src/app.py", "src/config.py"}
     assert not str(host_case.origin) in json.dumps(diff_payload)
 
-    # The post-approval reads are OpenCode-only: the Lean Weave evidence above
-    # is unchanged, so no workflow gateway send was added by inspection.
-    assert serve["sends"] + approve["sends"] == mcp["sends"]
     host_usage = step_usage(read_events)
     assert status_provider.request_count > 1
     assert host_usage["input"] > 0 and host_usage["output"] > 0
