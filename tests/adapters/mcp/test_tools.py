@@ -293,6 +293,29 @@ def test_service_errors_are_fixed_and_safe():
     assert "SECRET_CANARY" not in json.dumps(failed.structured_content)
 
 
+def test_changed_refusal_codes_are_fixed_and_not_retryable():
+    for code in (
+        "approval_conflict",
+        "review_unavailable",
+        "inspection_required",
+    ):
+        service = RecordingService(errors={"cancel": ServiceError(code)})
+        result = _registry(service).dispatch("cancel", {"feature_id": FEATURE_ID})
+        assert result.is_error is True
+        assert result.structured_content["code"] == code
+        assert result.structured_content["message"]
+        assert result.structured_content["retryable"] is False
+
+
+def test_status_with_cancel_requested_stays_a_business_outcome():
+    service = RecordingService(
+        results={"status": _status(cancel_requested=True)}
+    )
+    result = _registry(service).dispatch("status", {"feature_id": FEATURE_ID})
+    assert result.is_error is False
+    assert result.structured_content["cancel_requested"] is True
+
+
 def test_oversize_or_broken_projection_is_a_fixed_failure():
     class Fake:
         def __init__(self, payload):

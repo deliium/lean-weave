@@ -186,7 +186,9 @@ def ensure_routing_layout(common_dir: Path) -> Path:
 
 
 @contextlib.contextmanager
-def exclusive_lease(lock_path: Path) -> Iterator[None]:
+def exclusive_lease(
+    lock_path: Path, *, busy_error: type[WorktreeBusy] = WorktreeBusy
+) -> Iterator[None]:
     """Nonblocking exclusive lease released by the OS on process exit."""
 
     if lock_path.is_symlink():
@@ -211,7 +213,7 @@ def exclusive_lease(lock_path: Path) -> Iterator[None]:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             log.warning("[Worktree.registry] outcome=busy")
-            raise WorktreeBusy("lease_busy") from exc
+            raise busy_error("lease_busy") from exc
         except OSError as exc:
             raise WorktreeError("lease_unavailable") from exc
         try:

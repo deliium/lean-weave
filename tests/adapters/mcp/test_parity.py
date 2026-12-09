@@ -252,13 +252,20 @@ def _journal_evidence(origin: Path, feature_id: str) -> dict:
     snapshot = journal_for(worktree).reporting_snapshot(feature_id)
     assert snapshot.available is True
     assert snapshot.unresolved_charge == 0
+    segments = [
+        {"stage": attempt.stage, "task_id": attempt.task_id}
+        for attempt in snapshot.attempts
+    ]
+    stage_sends: dict[str, int] = {}
+    for segment in segments:
+        stage = str(segment["stage"])
+        stage_sends[stage] = stage_sends.get(stage, 0) + 1
     return {
         "worktree": worktree,
         "stages": [attempt.stage for attempt in snapshot.attempts],
-        "segments": [
-            {"stage": attempt.stage, "task_id": attempt.task_id}
-            for attempt in snapshot.attempts
-        ],
+        "segments": segments,
+        "stage_sends": stage_sends,
+        "attempts_match_segments": len(segments) == len(snapshot.attempts),
         "prompt": sum(
             (attempt.counters.input_tokens or 0) for attempt in snapshot.attempts
         ),
@@ -319,12 +326,17 @@ def _assert_matched_arm(direct, mcp, direct_case, mcp_case, feature_id):
     ):
         assert evidence["stages"], evidence
         assert evidence["attempts"] > 0
+        assert evidence["attempts_match_segments"] is True
+        assert sum(evidence["stage_sends"].values()) == evidence["attempts"]
+        assert evidence["prompt"] >= 0
+        assert evidence["completion"] >= 0
         assert evidence["charge"] is not None
     direct_evidence = _journal_evidence(direct_case.origin, direct["feature_id"])
     mcp_evidence = _journal_evidence(mcp_case.origin, feature_id)
     for key in (
         "stages",
         "segments",
+        "stage_sends",
         "prompt",
         "completion",
         "reasoning",

@@ -21,6 +21,7 @@ from typing import Any, Literal
 
 from lean_weave.errors import (
     ConfigError,
+    KeyedAllocationBusy,
     LeanWeaveError,
     ReviewRefusal,
     StateCorrupt,
@@ -55,9 +56,9 @@ from lean_weave.integration.contracts import (
 )
 from lean_weave.executor.models import normalize_tool_path
 from lean_weave.context.policy import contains_secret, is_hard_denied
-from lean_weave.logging_setup import get_logger
+from lean_weave.logging_setup import configured_secret_values, get_logger
 from lean_weave.schemas import Stage
-from lean_weave.workflow.lifecycle import plan_digest
+from lean_weave.workflow.lifecycle import ExecutionMode, plan_digest
 from lean_weave.workflow.results import WorkflowStatus, project_result
 from lean_weave.workflow.session import FeatureSession, KeyedStartDuplicate
 from lean_weave.workflow.state import JsonCheckpointStore, workspace_identity
@@ -78,6 +79,9 @@ log = get_logger("integration.service")
 MAX_PUBLIC_BYTES = 65_536
 MAX_PUBLIC_PATH_BYTES = 1_024
 _SAFE_PUBLIC_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_BIDI_CONTROLS = frozenset(
+    {0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)}
+)
 
 ALLOWED_PERMISSIONS = frozenset(
     {"read", "start_auto", "start_review", "resume", "approve", "cancel"}
@@ -180,10 +184,15 @@ class FeatureService:
         *,
         llm_provider: Any | None = None,
         backend: Any | None = None,
+        secret_env_names: tuple[str, ...] = (),
     ) -> None:
         self._scope = self._validate_scope(scope)
         self._llm_provider = llm_provider
         self._backend = backend
+        names = tuple(secret_env_names)
+        self._secret_env_names = (
+            names if "DEEPSEEK_API_KEY" in names else (*names, "DEEPSEEK_API_KEY")
+        )
         try:
             identity = preflight_repository(self._scope.root)
         except LeanWeaveError:
@@ -287,6 +296,14 @@ class FeatureService:
         self._validate_version(value)
         return require_exact(model_type, value)
 
+    def _sensitive_text(self, value: str) -> bool:
+        if contains_secret(value):
+            return True
+        return any(
+            secret in value
+            for secret in configured_secret_values(self._secret_env_names)
+        )
+
     # ------------------------------------------------------------------
     # Capability discovery
     # ------------------------------------------------------------------
@@ -341,7 +358,10 @@ class FeatureService:
         digest = request_digest(parsed.mode, parsed.description)
         existing = self._keyed_record(candidate)
         if existing is not None:
-            return self._duplicate(existing, digest)
+            return self._duplicate(existing, digest, feature_id=candidate)
+        if self._sensitive_text(parsed.description):
+            log.warning("[Integration.service] op=start outcome=sensitive_request")
+            raise ServiceError("invalid_request")
         if self._scope.operator_config is None:
             raise ServiceError("configuration_required")
 
@@ -349,6 +369,7 @@ class FeatureService:
             source_cwd=self._witness.root,
             llm_provider=self._llm_provider,
             backend=self._backend,
+            scoped_manager=self._manager,
         )
         try:
             session.start(
@@ -362,36 +383,57 @@ class FeatureService:
             existing = self._keyed_record(candidate)
             if existing is None:
                 raise ServiceError("operation_uncertain", feature_id=candidate) from None
-            return self._duplicate(existing, digest)
+            return self._duplicate(existing, digest, feature_id=candidate)
         except LeanWeaveError as exc:
-            record = self._keyed_record_or_none(candidate)
-            if record is not None:
-                log.warning("[Integration.service] op=start outcome=uncertain")
-                raise ServiceError("operation_uncertain", feature_id=candidate) from None
             if isinstance(exc, ConfigError):
                 raise ServiceError("configuration_rejected") from None
+            if isinstance(exc, KeyedAllocationBusy):
+                log.debug("[Integration.service] op=start outcome=allocation_busy")
+                raise ServiceError("busy") from None
+            if isinstance(exc, WorktreeConflict) and str(exc) == "idempotency_conflict":
+                log.warning("[Integration.service] op=start outcome=conflict")
+                raise ServiceError("idempotency_conflict") from None
+            recovery, _record = self._keyed_recovery(candidate, digest)
+            if recovery == "matched":
+                log.warning("[Integration.service] op=start outcome=uncertain")
+                raise ServiceError("operation_uncertain", feature_id=candidate) from None
+            if recovery == "unreadable":
+                log.warning("[Integration.service] op=start outcome=uncertain")
+                raise ServiceError("operation_uncertain") from None
+            if recovery == "conflict":
+                log.warning("[Integration.service] op=start outcome=conflict")
+                raise ServiceError("idempotency_conflict") from None
             if isinstance(exc, WorktreeBusy):
                 raise ServiceError("busy") from None
             if isinstance(exc, WorktreeConflict):
                 raise ServiceError("operation_failed") from None
             raise ServiceError("operation_failed") from None
 
-        record = self._keyed_record(candidate)
+        try:
+            record = self._keyed_record(candidate)
+        except ServiceError:
+            raise ServiceError("operation_uncertain", feature_id=candidate) from None
         if record is None:
             raise ServiceError("operation_uncertain", feature_id=candidate)
+        try:
+            projected = self._project_record(record)
+        except ServiceError:
+            raise ServiceError("operation_uncertain", feature_id=candidate) from None
         log.debug("[Integration.service] op=start outcome=started")
-        return StartResult(
-            feature=self._project_record(record), disposition="started"
-        )
+        return StartResult(feature=projected, disposition="started")
 
-    def _duplicate(self, record: RoutingRecord, digest: str) -> StartResult:
+    def _duplicate(
+        self, record: RoutingRecord, digest: str, *, feature_id: str | None = None
+    ) -> StartResult:
         if record.submission_digest != digest:
             log.warning("[Integration.service] op=start outcome=conflict")
             raise ServiceError("idempotency_conflict")
         log.debug("[Integration.service] op=start outcome=duplicate")
-        return StartResult(
-            feature=self._project_record(record), disposition="duplicate"
-        )
+        try:
+            projected = self._project_record(record)
+        except ServiceError:
+            raise ServiceError("operation_uncertain", feature_id=feature_id) from None
+        return StartResult(feature=projected, disposition="duplicate")
 
     def _keyed_record(self, feature_id: str) -> RoutingRecord | None:
         try:
@@ -403,11 +445,20 @@ class FeatureService:
             log.warning("[Integration.service] op=start outcome=state_unavailable")
             raise ServiceError("state_unavailable") from None
 
-    def _keyed_record_or_none(self, feature_id: str) -> RoutingRecord | None:
+    def _keyed_recovery(
+        self, feature_id: str, digest: str
+    ) -> tuple[str, RoutingRecord | None]:
+        """Classify a checked recovery read after an attempted admission."""
+
         try:
-            return self._keyed_record(feature_id)
+            record = self._keyed_record(feature_id)
         except ServiceError:
-            return None
+            return "unreadable", None
+        if record is None:
+            return "missing", None
+        if record.submission_digest != digest:
+            return "conflict", record
+        return "matched", record
 
     # ------------------------------------------------------------------
     # Status
@@ -456,6 +507,19 @@ class FeatureService:
             ProvisioningPhase.ARCHIVED,
             ProvisioningPhase.TOMBSTONE,
         }
+        if record.phase == ProvisioningPhase.READY:
+            try:
+                ready = self._manager.revalidate_scoped(record.feature_id)
+            except LeanWeaveError:
+                log.warning("[Integration.service] op=status outcome=identity_unavailable")
+                raise ServiceError("state_unavailable") from None
+            if (
+                ready.record.worktree_root != record.worktree_root
+                or ready.record.state_dir != record.state_dir
+            ):
+                log.warning("[Integration.service] op=status outcome=route_changed")
+                raise ServiceError("state_unavailable")
+            record = ready.record
         marker = self._marker(record)
         if record.phase in {
             ProvisioningPhase.RESERVED,
@@ -576,6 +640,8 @@ class FeatureService:
                     break
                 if _SAFE_PUBLIC_ID.fullmatch(task.id) is None:
                     continue
+                if self._sensitive_text(task.id):
+                    continue
                 tasks.append(ResultTask(id=task.id, status=task.status.value))
         result = FeatureResult(
             feature=status,
@@ -642,12 +708,22 @@ class FeatureService:
         entries: list[DiffEntry] = []
         withheld = False
         for entry in observed.entries:
+            candidate = (
+                entry.path[:-1]
+                if entry.path.endswith("/")
+                else entry.path
+            )
             try:
-                path = normalize_tool_path(entry.path.rstrip("/"))
+                path = normalize_tool_path(candidate)
+                if path != candidate:
+                    raise ValueError("noncanonical path")
+                for char in path:
+                    code = ord(char)
+                    if 0x80 <= code <= 0x9F or code in _BIDI_CONTROLS:
+                        raise ValueError("control character")
+                if len(path.encode("utf-8")) > MAX_PUBLIC_PATH_BYTES:
+                    raise ValueError("long path")
             except ValueError:
-                withheld = True
-                continue
-            if len(path.encode("utf-8")) > MAX_PUBLIC_PATH_BYTES:
                 withheld = True
                 continue
             if is_hard_denied(path, state_dir=record.state_dir):
@@ -656,7 +732,7 @@ class FeatureService:
             if config_name is not None and Path(path).name == config_name:
                 withheld = True
                 continue
-            if contains_secret(path):
+            if self._sensitive_text(path):
                 withheld = True
                 continue
             entries.append(
@@ -693,12 +769,17 @@ class FeatureService:
         self._require_permission("approve")
         parsed = self._request(ReviewRequest, request)
         record = self._lookup(parsed.feature_id)
-        status, envelope = self._snapshot(record)
         if record.phase in {
             ProvisioningPhase.ARCHIVED,
             ProvisioningPhase.TOMBSTONE,
         }:
             raise ServiceError("review_unavailable")
+        if record.phase == ProvisioningPhase.READY:
+            try:
+                self._marker(record)
+            except ServiceError:
+                raise ServiceError("inspection_required") from None
+        status, envelope = self._snapshot(record)
         if status.reason == "inspection_required":
             raise ServiceError("inspection_required")
         if status.cancel_requested:
@@ -714,24 +795,22 @@ class FeatureService:
         self._require_permission("approve")
         self._require_permission("resume")
         parsed = self._request(ReviewDecisionRequest, request)
-        if self._scope.operator_config is None:
-            raise ServiceError("configuration_required")
 
-        def guard(state: Any, control: Any) -> None:
-            current = self._manager.lookup_scoped(parsed.feature_id)
+        def guard(state: Any, control: Any, record: RoutingRecord) -> None:
             if state.stage in {Stage.DONE, Stage.FAILED}:
-                raise ServiceError("approval_conflict")
+                raise ReviewRefusal("approval_conflict")
             gate = getattr(control, "review_gate", None)
             if gate is None or gate.accepted or gate.token is None:
-                raise ServiceError("approval_conflict")
+                raise ReviewRefusal("approval_conflict")
             if state.plan is None or plan_digest(state.plan) != parsed.plan_digest:
-                raise ServiceError("approval_conflict")
-            self._challenge_from_envelope(current, state, control)
+                raise ReviewRefusal("approval_conflict")
+            self._challenge_from_envelope(record, state, control, strict=True)
 
         session = FeatureSession(
             source_cwd=self._witness.root,
             llm_provider=self._llm_provider,
             backend=self._backend,
+            scoped_manager=self._manager,
         )
         try:
             session.resume(
@@ -743,7 +822,9 @@ class FeatureService:
             )
         except ReviewRefusal as exc:
             raise ServiceError(exc.category) from None
-        except ConfigError:
+        except ConfigError as exc:
+            if str(exc) == "operator_config_required":
+                raise ServiceError("configuration_required") from None
             raise ServiceError("configuration_rejected") from None
         except WorktreeBusy:
             raise ServiceError("busy") from None
@@ -780,6 +861,7 @@ class FeatureService:
             source_cwd=self._witness.root,
             llm_provider=self._llm_provider,
             backend=self._backend,
+            scoped_manager=self._manager,
         )
         try:
             session.resume(
@@ -813,6 +895,7 @@ class FeatureService:
             source_cwd=self._witness.root,
             llm_provider=self._llm_provider,
             backend=self._backend,
+            scoped_manager=self._manager,
         )
         try:
             session.cancel(parsed.feature_id)
@@ -823,13 +906,25 @@ class FeatureService:
         return self._status(parsed.feature_id)
 
     def _challenge_from_envelope(
-        self, record: RoutingRecord, state: Any, control: Any
+        self,
+        record: RoutingRecord,
+        state: Any,
+        control: Any,
+        *,
+        strict: bool = False,
     ) -> ReviewChallenge:
+        eligibility_refusal = "approval_conflict" if strict else "review_unavailable"
+        if record.phase != ProvisioningPhase.READY:
+            raise ServiceError(eligibility_refusal)
+        if getattr(control, "mode", None) is not ExecutionMode.REVIEW:
+            raise ServiceError(eligibility_refusal)
+        if state.stage in {Stage.DONE, Stage.FAILED}:
+            raise ServiceError(eligibility_refusal)
         gate = getattr(control, "review_gate", None)
         if gate is None or gate.accepted or gate.token is None:
-            raise ServiceError("review_unavailable")
+            raise ServiceError(eligibility_refusal)
         if state.plan is None:
-            raise ServiceError("review_unavailable")
+            raise ServiceError(eligibility_refusal)
         if plan_digest(state.plan) != gate.plan_digest:
             raise ServiceError("review_unavailable")
         if any(
@@ -846,15 +941,32 @@ class FeatureService:
         if len(plan.tasks) > 32:
             raise ServiceError("review_unavailable")
         try:
-            goal = _public_text(plan.goal, MAX_PUBLIC_PATH_BYTES, newlines=False)
+            goal = _public_text(
+                plan.goal,
+                MAX_PUBLIC_PATH_BYTES,
+                newlines=False,
+                sensitive=self._sensitive_text,
+            )
             tasks: list[ReviewTask] = []
             for task in plan.tasks:
                 if _SAFE_PUBLIC_ID.fullmatch(task.id) is None:
                     raise ValueError("unsafe id")
+                if self._sensitive_text(task.id):
+                    raise ValueError("secret id")
                 if len(task.files) > 32 or len(task.depends_on) > 32:
                     raise ValueError("too many entries")
-                title = _public_text(task.title, MAX_PUBLIC_PATH_BYTES, newlines=False)
-                description = _public_text(task.description, 8_192, newlines=True)
+                title = _public_text(
+                    task.title,
+                    MAX_PUBLIC_PATH_BYTES,
+                    newlines=False,
+                    sensitive=self._sensitive_text,
+                )
+                description = _public_text(
+                    task.description,
+                    8_192,
+                    newlines=True,
+                    sensitive=self._sensitive_text,
+                )
                 files: list[str] = []
                 for raw in task.files:
                     path = normalize_tool_path(raw)
@@ -862,13 +974,15 @@ class FeatureService:
                         raise ValueError("denied path")
                     if len(path.encode("utf-8")) > MAX_PUBLIC_PATH_BYTES:
                         raise ValueError("long path")
-                    if contains_secret(path):
+                    if self._sensitive_text(path):
                         raise ValueError("secret path")
                     files.append(path)
                 depends_on: list[str] = []
                 for dependency in task.depends_on:
                     if _SAFE_PUBLIC_ID.fullmatch(dependency) is None:
                         raise ValueError("unsafe dependency")
+                    if self._sensitive_text(dependency):
+                        raise ValueError("secret dependency")
                     depends_on.append(dependency)
                 tasks.append(
                     ReviewTask(
@@ -1051,7 +1165,13 @@ class FeatureService:
         return any(getattr(control, name, None) is not None for name in names)
 
 
-def _public_text(value: Any, maximum: int, *, newlines: bool) -> str:
+def _public_text(
+    value: Any,
+    maximum: int,
+    *,
+    newlines: bool,
+    sensitive: Any = None,
+) -> str:
     if not isinstance(value, str):
         raise ValueError("text required")
     try:
@@ -1068,7 +1188,10 @@ def _public_text(value: Any, maximum: int, *, newlines: bool) -> str:
             raise ValueError("control character")
         if code == 127:
             raise ValueError("control character")
-    if contains_secret(value):
+    if sensitive is not None:
+        if sensitive(value):
+            raise ValueError("credential-like text")
+    elif contains_secret(value):
         raise ValueError("credential-like text")
     return value
 

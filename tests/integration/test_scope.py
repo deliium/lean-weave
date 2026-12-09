@@ -7,11 +7,13 @@ from pathlib import Path
 
 import pytest
 
+from lean_weave.errors import WorktreeError
 from lean_weave.integration import FeatureService, ServiceError, WorkspaceScope
 from lean_weave.providers.mock import MockLLMProvider
 from lean_weave.workflow.session import FeatureSession
 from lean_weave.workflow.state import JsonCheckpointStore
 from lean_weave.worktree import registry
+from lean_weave.worktree.manager import WorktreeManager
 
 from .support import final_response, git, make_config, make_parser, make_repo, plan_response
 
@@ -246,9 +248,74 @@ def test_review_pause_reports_review_before_pause_checkpoint(tmp_path: Path):
     repo = make_repo(tmp_path)
     _session, _config, _provider, view = _start_feature(repo, tmp_path, mode="review")
     assert view.status == "interrupted"
-    service = _service(repo)
+    service = _service(repo, permissions=("read", "approve"))
     status = service.status({"feature_id": view.feature_id})
     assert status.status == "interrupted"
     assert status.reason == "review_pending"
     assert status.next_action == "review"
     assert status.archived is False
+    # The gate published just before the pause stays presentable.
+    challenge = service.review_challenge({"feature_id": view.feature_id})
+    assert challenge.token
+    assert challenge.plan_digest.startswith("sha256:")
+
+
+def test_sibling_checkout_cannot_invoke_read_control_or_review_operations(
+    tmp_path: Path,
+):
+    repo = make_repo(tmp_path)
+    session, _config, provider, view = _start_feature(repo, tmp_path)
+    sibling = tmp_path / "sibling"
+    git(repo, "worktree", "add", "-q", "-b", "sibling", str(sibling))
+    service = _service(
+        sibling,
+        permissions=("read", "resume", "approve", "cancel"),
+    )
+    record = session._manager.lookup(view.feature_id)
+    checkpoint = (
+        Path(record.worktree_root)
+        / record.state_dir
+        / "workflow"
+        / f"{view.feature_id}.json"
+    )
+    before = checkpoint.read_bytes()
+
+    operations = (
+        lambda: service.status({"feature_id": view.feature_id}),
+        lambda: service.result({"feature_id": view.feature_id}),
+        lambda: service.diff({"feature_id": view.feature_id}),
+        lambda: service.review_challenge({"feature_id": view.feature_id}),
+        lambda: service.resume({"feature_id": view.feature_id}),
+        lambda: service.cancel({"feature_id": view.feature_id}),
+        lambda: service.decide_review(
+            {
+                "feature_id": view.feature_id,
+                "decision": "approve",
+                "plan_digest": "sha256:" + "a" * 64,
+                "token": "t" * 16,
+            }
+        ),
+    )
+    for operation in operations:
+        with pytest.raises(ServiceError) as refused:
+            operation()
+        assert refused.value.code == "not_found"
+    assert checkpoint.read_bytes() == before
+    assert len(provider.requests) == 2
+    assert registry.read_cancel_marker(repo / ".git", view.feature_id) is None
+
+
+def test_session_refuses_an_unbound_scoped_manager(tmp_path: Path):
+    repo = make_repo(tmp_path)
+    sibling = tmp_path / "sibling"
+    git(repo, "worktree", "add", "-q", "-b", "sibling", str(sibling))
+    with pytest.raises(WorktreeError, match="invalid_scoped_manager"):
+        FeatureSession(
+            source_cwd=repo,
+            scoped_manager=WorktreeManager(sibling, scoped=True),
+        )
+    with pytest.raises(WorktreeError, match="invalid_scoped_manager"):
+        FeatureSession(
+            source_cwd=repo,
+            scoped_manager=WorktreeManager(repo),
+        )

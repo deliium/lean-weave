@@ -483,6 +483,117 @@ def test_malformed_marker_is_not_treated_as_absence(tmp_path: Path):
     assert len(provider.requests) == 1
 
 
+def test_stale_gate_after_cancellation_or_archival_refuses_without_settling(
+    tmp_path: Path,
+):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+    _feature, provider, feature_id = _start_review(repo, config)
+    challenge = _service(repo, config).review_challenge({"feature_id": feature_id})
+    cancelled = _service(repo, None).cancel({"feature_id": feature_id})
+    assert cancelled.status == "cancelled"
+    cancelled_bytes = _checkpoint_path(repo, feature_id).read_bytes()
+
+    with pytest.raises(ServiceError) as challenge_refused:
+        _service(repo, config).review_challenge({"feature_id": feature_id})
+    assert challenge_refused.value.code == "review_unavailable"
+    with pytest.raises(ServiceError) as decision_refused:
+        _service(repo, None).decide_review(
+            {
+                "feature_id": feature_id,
+                "decision": "approve",
+                "plan_digest": challenge.plan_digest,
+                "token": challenge.token,
+            }
+        )
+    assert decision_refused.value.code == "approval_conflict"
+    assert _checkpoint_path(repo, feature_id).read_bytes() == cancelled_bytes
+    assert registry.read_cancel_marker(repo / ".git", feature_id) is None
+    assert len(provider.requests) == 1
+
+    session = FeatureSession(source_cwd=repo)
+    session.cleanup_worktree(feature_id, confirm=True)
+    with pytest.raises(ServiceError) as archived_challenge:
+        _service(repo, config).review_challenge({"feature_id": feature_id})
+    assert archived_challenge.value.code == "review_unavailable"
+    with pytest.raises(ServiceError) as archived_decision:
+        _service(repo, None).decide_review(
+            {
+                "feature_id": feature_id,
+                "decision": "approve",
+                "plan_digest": challenge.plan_digest,
+                "token": challenge.token,
+            }
+        )
+    assert archived_decision.value.code == "approval_conflict"
+    assert len(provider.requests) == 1
+
+
+def test_malformed_marker_with_actionable_gate_requires_inspection(
+    tmp_path: Path,
+):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+    _feature, provider, feature_id = _start_review(repo, config)
+    challenge = _service(repo, config).review_challenge({"feature_id": feature_id})
+    checkpoint = _checkpoint_path(repo, feature_id)
+    before = checkpoint.read_bytes()
+    marker_path = registry.cancel_marker_path(repo / ".git", feature_id)
+    marker_path.write_text("{not json", encoding="utf-8")
+
+    for operation in (
+        lambda: _service(repo, config).review_challenge(
+            {"feature_id": feature_id}
+        ),
+        lambda: _service(repo, config).decide_review(
+            {
+                "feature_id": feature_id,
+                "decision": "approve",
+                "plan_digest": challenge.plan_digest,
+                "token": challenge.token,
+            }
+        ),
+    ):
+        with pytest.raises(ServiceError) as refused:
+            operation()
+        assert refused.value.code == "inspection_required"
+    assert checkpoint.read_bytes() == before
+    assert marker_path.read_text(encoding="utf-8") == "{not json"
+    assert len(provider.requests) == 1
+
+
+def test_consumed_gate_is_unavailable_and_cannot_be_replayed(tmp_path: Path):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+    _feature, provider, feature_id = _start_review(repo, config)
+    challenge = _service(repo, config).review_challenge({"feature_id": feature_id})
+    done = _service(
+        repo, config, MockLLMProvider([final_response()])
+    ).decide_review(
+        {
+            "feature_id": feature_id,
+            "decision": "approve",
+            "plan_digest": challenge.plan_digest,
+            "token": challenge.token,
+        }
+    )
+    assert done.status == "success"
+    with pytest.raises(ServiceError) as unavailable:
+        _service(repo, config).review_challenge({"feature_id": feature_id})
+    assert unavailable.value.code == "review_unavailable"
+    with pytest.raises(ServiceError) as replay:
+        _service(repo, config).decide_review(
+            {
+                "feature_id": feature_id,
+                "decision": "approve",
+                "plan_digest": challenge.plan_digest,
+                "token": challenge.token,
+            }
+        )
+    assert replay.value.code == "approval_conflict"
+    assert len(provider.requests) == 1
+
+
 def test_terminal_and_archived_cancel_do_not_restart_work(tmp_path: Path):
     repo = make_repo(tmp_path)
     config = _config(tmp_path)

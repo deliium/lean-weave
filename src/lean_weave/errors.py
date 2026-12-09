@@ -234,6 +234,10 @@ class WorktreeBusy(WorktreeError):
     """Another cooperative process holds the worktree or routing lease."""
 
 
+class KeyedAllocationBusy(WorktreeBusy):
+    """A keyed admission lost contention before any route was published."""
+
+
 class WorktreeConflict(WorktreeError):
     """Feature ID, branch, path, or registration already conflicts."""
 

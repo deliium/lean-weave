@@ -209,6 +209,7 @@ class ReviewDecisionRequest(FeatureRequest):
     token: str = Field(
         min_length=MIN_REVIEW_TOKEN_CHARS,
         max_length=MAX_REVIEW_TOKEN_CHARS,
+        repr=False,
     )
 
 

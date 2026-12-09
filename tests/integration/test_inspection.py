@@ -8,7 +8,13 @@ from pathlib import Path
 import pytest
 
 from lean_weave.errors import GitOperationError, WorktreeError
-from lean_weave.integration import DiffRequest, FeatureService, ResultRequest, WorkspaceScope
+from lean_weave.integration import (
+    DiffRequest,
+    FeatureService,
+    ResultRequest,
+    ServiceError,
+    WorkspaceScope,
+)
 from lean_weave.integration.contracts import compact_json_bytes
 from lean_weave.metrics.jsonl import JsonlMetricsCollector
 from lean_weave.providers.mock import MockLLMProvider
@@ -153,6 +159,34 @@ def test_diff_withholds_absolute_control_and_symlink_paths(tmp_path: Path, monke
     diff = _service(repo).diff({"feature_id": provisioned.feature_id})
     assert [entry.path for entry in diff.entries] == ["src/a.py"]
     assert diff.availability == "changes"
+
+
+def test_diff_requires_canonical_unicode_safe_path_spelling(tmp_path: Path, monkeypatch):
+    repo = make_repo(tmp_path)
+    _manager, provisioned, _root = _manager_feature(repo)
+
+    def fake_status(*_args, **_kwargs):
+        return GitStatusResult(
+            entries=(
+                GitStatusEntry(path="src/\u00e9.py", xy=" M"),
+                GitStatusEntry(path="dir/", xy="??"),
+                GitStatusEntry(path="src/a.py", xy=" M"),
+                GitStatusEntry(path="bad\x85name", xy=" M"),
+                GitStatusEntry(path="src/\u202eexe.py", xy=" M"),
+                GitStatusEntry(path="./src/a.py", xy=" M"),
+                GitStatusEntry(path="src\\a.py", xy=" M"),
+            )
+        )
+
+    monkeypatch.setattr("lean_weave.integration.service.read_status", fake_status)
+    diff = _service(repo).diff({"feature_id": provisioned.feature_id})
+    assert [entry.path for entry in diff.entries] == [
+        "dir",
+        "src/a.py",
+        "src/\u00e9.py",
+    ]
+    assert diff.availability == "changes"
+    assert diff.truncated is False
 
 
 def test_diff_fails_closed_on_git_capture_and_identity_errors(
@@ -332,6 +366,93 @@ def test_result_uses_checkpoint_counters_even_when_journal_is_ahead(
     assert sum(
         (attempt.counters.input_tokens or 0) for attempt in snapshot.attempts
     ) > result.usage.prompt_tokens
+
+
+def test_new_admission_rejects_configured_secret_description_but_replay_is_safe(
+    tmp_path: Path, monkeypatch,
+):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+    provider = MockLLMProvider([plan_response(), final_response()])
+    first = _service(repo, config, provider).start(
+        {"description": "edit a", "mode": "auto", "idempotency_key": "k" * 16}
+    )
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "edit a")
+
+    replay = _service(repo, None, MockLLMProvider([])).start(
+        {"description": "edit a", "mode": "auto", "idempotency_key": "k" * 16}
+    )
+    assert replay.disposition == "duplicate"
+    assert replay.feature.feature_id == first.feature.feature_id
+    assert len(provider.requests) == 2
+
+    with pytest.raises(ServiceError) as refused:
+        _service(repo, config).start(
+            {"description": "edit a", "mode": "auto", "idempotency_key": "z" * 16}
+        )
+    assert refused.value.code == "invalid_request"
+
+
+def test_result_omits_task_ids_matching_configured_secret_values(
+    tmp_path: Path, monkeypatch,
+):
+    repo = make_repo(tmp_path)
+    _manager, provisioned, root = _manager_feature(repo)
+    canary = "task-canary-123456"
+    _seed_checkpoint(
+        root,
+        provisioned.feature_id,
+        tasks=[ImplementationTask(id=canary, title="edit")],
+    )
+    monkeypatch.setenv("CUSTOM_SECRET", canary)
+    service = FeatureService(
+        WorkspaceScope(repo, PERMS),
+        secret_env_names=("CUSTOM_SECRET",),
+    )
+    result = service.result({"feature_id": provisioned.feature_id})
+    assert result.tasks == []
+    assert result.truncated is True
+    assert canary not in json.dumps(result.model_dump(mode="json"))
+
+
+def test_review_fields_matching_host_selected_secret_refuse_presentation(
+    tmp_path: Path, monkeypatch,
+):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+    canary = "review-canary-value-123"
+    monkeypatch.setenv("CUSTOM_REVIEW_SECRET", canary)
+    provider = MockLLMProvider([plan_response(description=canary)])
+    service = FeatureService(
+        WorkspaceScope(
+            repo,
+            frozenset({"read", "start_review", "approve", "resume"}),
+            config,
+        ),
+        llm_provider=provider,
+        secret_env_names=("CUSTOM_REVIEW_SECRET",),
+    )
+    feature = service.start(
+        {"description": "edit a", "mode": "review", "idempotency_key": "k" * 16}
+    ).feature
+    record = FeatureSession(source_cwd=repo)._manager.lookup(feature.feature_id)
+    envelope = JsonCheckpointStore(
+        Path(record.worktree_root), state_dir=record.state_dir
+    ).load_checkpoint(feature.feature_id)
+    token = envelope.control.review_gate.token
+    with pytest.raises(ServiceError) as hidden:
+        service.review_challenge({"feature_id": feature.feature_id})
+    assert hidden.value.code == "review_unavailable"
+    with pytest.raises(ServiceError) as refused:
+        service.decide_review(
+            {
+                "feature_id": feature.feature_id,
+                "decision": "approve",
+                "plan_digest": envelope.control.review_gate.plan_digest,
+                "token": token,
+            }
+        )
+    assert refused.value.code == "review_unavailable"
 
 
 def test_queries_never_construct_providers_or_write_state(tmp_path: Path, monkeypatch):

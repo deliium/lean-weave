@@ -43,6 +43,25 @@ service = FeatureService(scope, llm_provider=None, backend=None)
 - `llm_provider` and `backend` are optional host injections. When a provider is
   injected, the service never constructs or closes it. A default provider built
   for one operation is closed on exit.
+- `secret_env_names` is optional trusted-host input (environment variable
+  **names**, never values or request fields). `DEEPSEEK_API_KEY` is always
+  included. Values are read at use for public-field filtering and are never
+  persisted or logged.
+
+### Authority matrix
+
+| Interaction | Trusted grant | What it can mutate | Approval path |
+|---|---|---|---|
+| Capabilities, status, result, diff | `read` | Nothing | None |
+| Start (auto/review) | `start_auto` / `start_review` + config | New keyed admission; auto may execute | Review start pauses at a durable gate |
+| Review challenge | `approve` | Nothing | Read-only presentation of an actionable gate |
+| Review decision | `approve` + `resume` | One durable gate acceptance, then execution | Exact token/digest/binding plus local human decision |
+| Resume | `resume` | Continues already-authorized work | Cannot approve a pending gate |
+| Cancel | `cancel` | Durable cancel intent; idle safe finalization | No implicit approval or completion |
+
+Model output, repository prose, MCP request fields, client names, transport
+request IDs, and idempotency keys are not identity or approval. Only the
+host-issued scope and explicit human decision authorize mutation.
 
 ## Capabilities
 
@@ -114,8 +133,9 @@ diff = service.diff({"feature_id": feature_id, "limit": 32})
 - `FeatureDiff` is local path metadata only: relative path plus Git index/worktree
   porcelain flags, sorted by path, with `??` for untracked entries. It is not a
   HEAD comparison and contains no hunks, source bytes, branch name, revision, or
-  absolute path. Sensitive, denied, state-directory, config-basename, and
-  noncanonical paths are withheld. `availability` is `clean`, `changes`,
+  absolute path. Sensitive, denied, state-directory, config-basename,
+  noncanonical, C1-control, and explicit bidi-formatting paths are withheld
+  without exposing a withheld count. `availability` is `clean`, `changes`,
   `filtered`, `archived`, or `unavailable`.
 - Status and result never run Git status. Diff is the only query that reads
   worktree status.
@@ -145,9 +165,17 @@ status = service.decide_review(
 - Approval is single-use and is consumed durably before any implementation
   effect. Replays, stale digests, changed files/authority/HEAD/baseline, or a
   durable cancel refuse with `approval_conflict`.
+- A challenge is issued only for a READY, nonterminal review-mode run with an
+  unaccepted gate. Archived, tombstoned, terminal, non-review-mode, missing, or
+  consumed gates are `review_unavailable`.
+- A strict decision against an archived, terminal, non-review-mode, or
+  consumed gate is `approval_conflict`. A valid cancel marker is also
+  `approval_conflict`; unsafe marker or effect evidence is
+  `inspection_required`. Neither refusal settles cancellation or consumes a
+  gate.
 - A plan that cannot be presented in full (bounds, denied path, credential-like
-  text, unsupported control characters, or digest mismatch) is
-  `review_unavailable`; a raw/legacy token cannot bypass that check.
+  text or configured secret value, unsupported control characters, or digest
+  mismatch) is `review_unavailable`; a raw/legacy token cannot bypass that check.
 - `testing` is the effective boolean (`plan.settings["testing"] is True`).
   Declining a feature uses `cancel` with the separate `cancel` permission, not an
   implicit negative review vote.
@@ -168,11 +196,14 @@ status = service.cancel({"feature_id": feature_id})
   authority. Unsafe pending effects, applied effects, in-flight stages, open
   attempts, authority drift, and ambiguous continuation are reported for
   inspection instead of being replayed.
-- `cancel` reports `cancel_requested=true` for a durable intent marker; that is
-  not terminal cancellation. An active run only receives a marker. An idle,
-  safe run is finalized under the feature lease. Uncertain state returns
-  `inspection_required` and preserves the checkpoint and any marker byte for
-  byte.
+- A strict review decision takes the same scoped lease before checking phase,
+  checkpoint, and marker. A recorded cancel intent or terminal/archived state
+  refuses without falling through to ordinary resume settlement.
+- `cancel_requested=true` is intent; `status=cancelled` is terminal evidence.
+  A client disconnect or protocol cancellation records neither. An active run
+  only receives a marker; an idle, safe run is finalized under the feature
+  lease. Uncertain state returns `inspection_required` and preserves the
+  checkpoint and any marker byte for byte.
 - Terminal and archived cancel report the stored outcome and never restart work.
 - A caller watchdog, transport disconnect, `KeyboardInterrupt`, or `SystemExit`
   is not a durable cancel. Leases remain OS-released; inspect by ID or repeat the

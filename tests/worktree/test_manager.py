@@ -7,14 +7,22 @@ from pathlib import Path
 
 import pytest
 
-from lean_weave.errors import WorktreeBusy, WorktreeConflict, WorktreeError
+from lean_weave.errors import (
+    KeyedAllocationBusy,
+    WorktreeBusy,
+    WorktreeConflict,
+    WorktreeError,
+)
 from lean_weave.worktree.manager import WorktreeManager
+from lean_weave.worktree import registry
 from lean_weave.worktree.registry import (
     Ownership,
     ProvisioningPhase,
+    allocation_lock_path,
     exclusive_lease,
     feature_lock_path,
     read_routing,
+    worktree_parent,
 )
 
 
@@ -363,3 +371,28 @@ def test_scoped_lookup_rejects_sibling_checkout_and_foreign_route(tmp_path: Path
 
     scoped = WorktreeManager(origin, scoped=True)
     assert scoped.lookup_scoped(provisioned.feature_id).feature_id == provisioned.feature_id
+
+
+def test_keyed_allocation_contention_is_typed(tmp_path: Path):
+    origin = _init_repo(tmp_path / "origin")
+    manager = WorktreeManager(origin)
+    digest = "a" * 64
+    feature_id = "api-" + "b" * 64
+    with exclusive_lease(allocation_lock_path(manager.source.common_dir)):
+        with pytest.raises(KeyedAllocationBusy, match="lease_busy"):
+            manager.create_keyed(feature_id, digest)
+    assert registry.list_routing_ids(manager.source.common_dir) == ()
+
+
+def test_keyed_create_refuses_unsafe_managed_parent(tmp_path: Path):
+    origin = _init_repo(tmp_path / "origin")
+    manager = WorktreeManager(origin)
+    parent = worktree_parent(origin.resolve(), manager.source.common_dir)
+    canary = tmp_path / "canary-parent"
+    canary.mkdir()
+    parent.symlink_to(canary, target_is_directory=True)
+
+    with pytest.raises(WorktreeError):
+        manager.create_keyed("api-" + "c" * 64, "d" * 64)
+    assert list(canary.iterdir()) == []
+    assert registry.list_routing_ids(manager.source.common_dir) == ()

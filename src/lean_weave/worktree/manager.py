@@ -16,6 +16,7 @@ from pathlib import Path
 
 from lean_weave.errors import (
     GitOperationError,
+    KeyedAllocationBusy,
     LeanWeaveError,
     UnsupportedRepository,
     WorktreeBusy,
@@ -182,6 +183,20 @@ class WorktreeManager:
         except OSError as exc:
             raise WorktreeError("routing_unreadable") from exc
 
+    def _validate_managed_parent(self, parent: Path) -> None:
+        """Validate the managed parent before any keyed provisioning write."""
+
+        trusted = self._source.root.resolve().parent
+        self._refuse_symlink_below(trusted, parent)
+        try:
+            info = os.lstat(parent)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise WorktreeError("worktree_parent_unreadable") from exc
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+            raise WorktreeError("worktree_parent_unsafe")
+
     def create(self) -> ProvisionedWorktree:
         """Reserve a feature ID and provision a managed linked worktree."""
 
@@ -269,12 +284,15 @@ class WorktreeManager:
         if _SUBMISSION_DIGEST.fullmatch(submission_digest or "") is None:
             raise WorktreeError("invalid_submission_digest")
         common = self._source.common_dir
-        with exclusive_lease(registry.allocation_lock_path(common)):
+        with exclusive_lease(
+            registry.allocation_lock_path(common), busy_error=KeyedAllocationBusy
+        ):
             existing = self._keyed_existing(safe, submission_digest)
             if existing is not None:
                 return existing
             branch = f"feature/{safe}"
             parent = registry.worktree_parent(self._source.root, common)
+            self._validate_managed_parent(parent)
             try:
                 parent.mkdir(parents=True, exist_ok=True)
                 os.chmod(parent, 0o700)
@@ -438,6 +456,8 @@ class WorktreeManager:
                 return ProvisionedWorktree(feature_id=feature_id, record=record, identity=candidate)
 
     def lookup(self, feature_id: str) -> RoutingRecord:
+        if self._scoped:
+            return self.lookup_scoped(feature_id)
         return read_routing(self._source.common_dir, normalize_feature_id(feature_id))
 
     def inspect(self, feature_id: str) -> WorktreeInspection:
@@ -502,6 +522,10 @@ class WorktreeManager:
 
     @contextlib.contextmanager
     def lease(self, feature_id: str):
+        if self._scoped:
+            with self.lease_scoped(feature_id) as record:
+                yield record
+            return
         safe = normalize_feature_id(feature_id)
         with exclusive_lease(feature_lock_path(self._source.common_dir, safe)):
             yield self.lookup(safe)
@@ -515,7 +539,7 @@ class WorktreeManager:
 
         safe = normalize_feature_id(feature_id)
         common = self._source.common_dir
-        record = read_routing(common, safe)
+        record = self.lookup(safe)
         if record.phase in {
             ProvisioningPhase.TOMBSTONE,
             ProvisioningPhase.ARCHIVED,
@@ -527,7 +551,12 @@ class WorktreeManager:
             with exclusive_lease(lock):
                 return "idle"
         except WorktreeBusy:
-            publish_cancel_marker(common, safe, worktree_root=record.worktree_root)
+            if self._scoped:
+                self.publish_cancel_scoped(safe)
+            else:
+                publish_cancel_marker(
+                    common, safe, worktree_root=record.worktree_root
+                )
             return "requested"
 
     def consume_cancel_marker(self, feature_id: str) -> bool:

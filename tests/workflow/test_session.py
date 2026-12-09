@@ -7,10 +7,12 @@ from pathlib import Path
 
 import pytest
 
+from lean_weave.config.loader import MAX_SCOPED_CONFIG_BYTES, load_config
 from lean_weave.errors import ConfigError
 from lean_weave.providers.mock import MockLLMProvider
 from lean_weave.schemas import SCHEMA_VERSION, TokenUsage, VerificationResult, VerificationStatus
 from lean_weave.workflow.session import FeatureSession
+from lean_weave.worktree.manager import WorktreeManager
 
 
 def _run(root: Path, *args: str) -> None:
@@ -244,6 +246,107 @@ def test_durable_cancel_wins_over_resume(tmp_path: Path):
     assert cancelled.status == "cancelled"
     assert cancelled.cancel_requested is False
     assert [request["stage"] for request in provider.requests] == ["plan"]
+
+
+def _scoped_session(origin: Path) -> FeatureSession:
+    return FeatureSession(
+        source_cwd=origin,
+        llm_provider=MockLLMProvider([]),
+        scoped_manager=WorktreeManager(origin, scoped=True),
+    )
+
+
+def test_scoped_config_requires_a_canonical_regular_file(tmp_path: Path):
+    origin = _repo(tmp_path)
+    parser = _parser(tmp_path)
+    config = _operator_config(tmp_path, parser)
+    session = _scoped_session(origin)
+
+    leaf = tmp_path / "leaf-link.yaml"
+    leaf.symlink_to(config)
+    with pytest.raises(ConfigError) as linked:
+        session.start("edit a", mode="auto", config_path=leaf)
+    assert str(linked.value) == "operator_config_invalid"
+    assert str(tmp_path) not in str(linked.value)
+
+    directory = tmp_path / "config-dir"
+    directory.mkdir()
+    (directory / "operator.yaml").write_text(config.read_text(), encoding="utf-8")
+    ancestor = tmp_path / "dir-link"
+    ancestor.symlink_to(directory, target_is_directory=True)
+    with pytest.raises(ConfigError) as escaped:
+        session.start(
+            "edit a", mode="auto", config_path=ancestor / "operator.yaml"
+        )
+    assert str(escaped.value) == "operator_config_invalid"
+
+    fifo = tmp_path / "operator.fifo"
+    import os
+
+    os.mkfifo(fifo)
+    with pytest.raises(ConfigError) as non_regular:
+        session.start("edit a", mode="auto", config_path=fifo)
+    assert str(non_regular.value) in {
+        "operator_config_invalid",
+        "operator_config_unreadable",
+    }
+
+    missing = tmp_path / "missing.yaml"
+    with pytest.raises(ConfigError) as absent:
+        session.start("edit a", mode="auto", config_path=missing)
+    assert str(absent.value) == "operator_config_unreadable"
+
+
+def test_scoped_config_byte_cap_and_fixed_diagnostics(tmp_path: Path):
+    parser = _parser(tmp_path)
+    config = _operator_config(tmp_path, parser)
+    text = config.read_text(encoding="utf-8")
+    padding = MAX_SCOPED_CONFIG_BYTES - len(text.encode("utf-8"))
+    assert padding > 0
+    exact = tmp_path / "exact.yaml"
+    exact.write_text(text + ("#" * (padding - 1)) + "\n", encoding="utf-8")
+    assert exact.stat().st_size == MAX_SCOPED_CONFIG_BYTES
+    loaded = load_config(exact, required=True, scoped=True)
+    assert loaded.config.version == 1
+
+    over = tmp_path / "over.yaml"
+    over.write_text(text + ("#" * padding) + "\n", encoding="utf-8")
+    assert over.stat().st_size > MAX_SCOPED_CONFIG_BYTES
+    with pytest.raises(ConfigError) as oversized:
+        load_config(over, required=True, scoped=True)
+    assert str(oversized.value) == "operator_config_invalid"
+    assert str(over) not in str(oversized.value)
+
+    invalid = tmp_path / "invalid.yaml"
+    invalid.write_text("version: [unterminated\n", encoding="utf-8")
+    with pytest.raises(ConfigError) as malformed:
+        load_config(invalid, required=True, scoped=True)
+    assert str(malformed.value) == "operator_config_invalid"
+    assert "unterminated" not in str(malformed.value)
+
+
+def test_existing_keyed_replay_does_not_reread_scoped_config(tmp_path: Path):
+    origin = _repo(tmp_path)
+    parser = _parser(tmp_path)
+    config = _operator_config(tmp_path, parser)
+    session = FeatureSession(
+        source_cwd=origin,
+        llm_provider=MockLLMProvider([_plan_response(), _final()]),
+        scoped_manager=WorktreeManager(origin, scoped=True),
+    )
+    key = "k" * 16
+    view = session.start(
+        "edit a",
+        mode="auto",
+        config_path=config,
+        keyed_feature_id="api-" + "a" * 64,
+        submission_digest="b" * 64,
+    )
+    assert view.status == "success"
+
+    # Replay/terminal reads must not need the config at all.
+    terminal = session.resume(view.feature_id)
+    assert terminal.status == "success"
 
 
 def test_v2_authority_digest_is_versioned_and_v1_stays_legacy(tmp_path: Path):

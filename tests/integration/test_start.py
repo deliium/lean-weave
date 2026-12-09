@@ -152,6 +152,63 @@ def test_competing_starts_launch_at_most_one_workflow(tmp_path: Path):
     assert sum(len(provider.requests) for provider in providers) == 2
 
 
+def test_allocation_contention_before_admission_is_busy(tmp_path: Path):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+    provider = MockLLMProvider([])
+    lock = registry.allocation_lock_path(repo / ".git")
+    with registry.exclusive_lease(lock):
+        with pytest.raises(ServiceError) as busy:
+            _service(repo, config, provider).start(_start_request())
+    assert busy.value.code == "busy"
+    assert busy.value.retryable is True
+    assert busy.value.feature_id is None
+    assert _worktree_paths(repo) == []
+    assert provider.requests == []
+
+
+def test_projection_failure_after_admission_is_uncertain_with_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+    provider = MockLLMProvider([plan_response(), final_response()])
+
+    def fail(_service, _record):
+        raise ServiceError("state_unavailable")
+
+    monkeypatch.setattr(FeatureService, "_project_record", fail)
+    with pytest.raises(ServiceError) as uncertain:
+        _service(repo, config, provider).start(_start_request())
+    assert uncertain.value.code == "operation_uncertain"
+    assert uncertain.value.feature_id == _feature_id(repo)
+    assert len(provider.requests) == 2
+    assert len(_worktree_paths(repo)) == 1
+
+
+def test_route_reread_failure_after_admission_is_uncertain_with_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    repo = make_repo(tmp_path)
+    config = _config(tmp_path)
+    provider = MockLLMProvider([plan_response(), final_response()])
+    original = FeatureService._keyed_record
+    calls = {"count": 0}
+
+    def flaky(self, feature_id):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return original(self, feature_id)
+        raise ServiceError("state_unavailable")
+
+    monkeypatch.setattr(FeatureService, "_keyed_record", flaky)
+    with pytest.raises(ServiceError) as uncertain:
+        _service(repo, config, provider).start(_start_request())
+    assert uncertain.value.code == "operation_uncertain"
+    assert uncertain.value.feature_id == _feature_id(repo)
+    assert len(provider.requests) == 2
+
+
 def test_crash_after_admission_reports_uncertainty_and_same_key_recovers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

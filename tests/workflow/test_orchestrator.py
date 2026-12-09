@@ -6,6 +6,7 @@ from lean_weave.errors import (
     InvalidTransition,
     PlanValidationError,
     ProviderError,
+    ReviewRefusal,
 )
 from lean_weave.executor.approval import approve_tools
 from lean_weave.providers.mock import MockLLMProvider
@@ -531,6 +532,71 @@ def test_review_stale_binding_and_baseline_drift(tmp_path):
     baseline["value"] = "sha256:" + "2" * 64
     stale = orchestrator.resume("stale", {"kind": "approve_review", "token": token})
     assert stale.interrupt["reason"] in {"stale_baseline", "stale_binding"}
+    assert len(provider.requests) == 1
+    assert runner.run_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("late_outcome", "category"),
+    [("requested", "approval_conflict"), ("error", "inspection_required")],
+)
+def test_strict_acceptance_rechecks_cancellation_probe(
+    tmp_path, late_outcome: str, category: str
+):
+    from lean_weave.workflow.lifecycle import ExecutionMode
+
+    provider = MockLLMProvider([_plan_response(), _final()])
+    runner = ScriptedRunner([VerificationResult(status=VerificationStatus.PASS)])
+    store = JsonCheckpointStore(tmp_path)
+    approval = _approval(tmp_path)
+    tools = WorkflowTools(approval, task_files=[], checks_ready=True)
+    fingerprint = "sha256:" + "d" * 64
+    armed = {"on": False, "count": 0}
+
+    def probe() -> bool:
+        if not armed["on"]:
+            return False
+        armed["count"] += 1
+        # 1 = strict precheck, 2 = last acceptance check.
+        if armed["count"] == 1:
+            return False
+        if late_outcome == "error":
+            raise RuntimeError("probe unavailable")
+        return True
+
+    orchestrator = MinimalWorkflowOrchestrator(
+        config=WorkflowConfig(),
+        llm_provider=provider,
+        context_provider=FakeContext(),
+        state_store=store,
+        verification_runner=runner,
+        tools=tools,
+        plan_policy=_policy(),
+        mode=ExecutionMode.REVIEW,
+        pinned_head="d" * 40,
+        baseline_fingerprint=lambda: fingerprint,
+        cancel_check=probe,
+    )
+    paused = orchestrator.run_feature("cancel-check", "edit a")
+    assert paused.interrupt["reason"] == "review_pending"
+    armed["on"] = True
+    envelope = store.load_checkpoint("cancel-check")
+    token = envelope.control.review_gate.token
+    digest = envelope.control.review_gate.plan_digest
+
+    with pytest.raises(ReviewRefusal) as refused:
+        orchestrator.resume(
+            "cancel-check",
+            {
+                "kind": "approve_review",
+                "token": token,
+                "expected_plan_digest": digest,
+            },
+        )
+    assert refused.value.category == category
+    after = store.load_checkpoint("cancel-check")
+    assert after.control.review_gate.accepted is False
+    assert after.control.review_gate.token == token
     assert len(provider.requests) == 1
     assert runner.run_calls == 0
 

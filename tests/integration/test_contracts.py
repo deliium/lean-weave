@@ -58,6 +58,8 @@ def test_valid_requests_round_trip_through_json_mappings():
     )
     assert decision.decision == "approve"
     assert decision.model_dump(mode="json")["plan_digest"] == DIGEST
+    assert "t" * 16 not in repr(decision)
+    assert decision.model_dump(mode="json")["token"] == "t" * 16
 
 
 def test_omitted_version_defaults_to_one():

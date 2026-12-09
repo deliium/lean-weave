@@ -131,7 +131,9 @@ wl mcp approve FEATURE_ID \
 The approval command requires a controlling terminal and prints the ordered plan.
 Only the exact typed confirmation is accepted. Declining leaves the pending gate
 untouched. MCP has no approval tool and no token path; `lean_weave_approval_status`
-is a redacted snapshot, not a statement that approval is available.
+is a redacted snapshot, not a statement that approval is available. The shared
+[authority matrix](integration-api.md#authority-matrix) is the single contract for
+every local client; OpenCode tool confirmation is not plan approval.
 
 OpenCode's `ask` decision and Lean Weave plan approval are separate:
 

@@ -96,9 +96,11 @@ Successful results are allowlisted DTOs or the local approval projection and are
 limited to 65,536 bytes of compact JSON. MCP success uses typed
 `structuredContent` with an empty `content` list. Errors use `isError: true`,
 fixed `code`/`message`/`retryable` fields, an optional service-authored feature
-ID, and one fixed safe text item. `busy` is the only retryable code. Raw JSON-RPC
-validation details, exception text, prompts, source, paths, tokens and plan
-material are never forwarded.
+ID, and one fixed safe text item. `busy` is the only retryable code; stale
+review, unavailable presentation, and unsafe-state refusals appear as
+`approval_conflict`, `review_unavailable`, and `inspection_required`. Raw
+JSON-RPC validation details, exception text, prompts, source, paths, tokens and
+plan material are never forwarded.
 
 Business outcomes such as `failed`, `review_pending`, `budget_exhausted` and
 `cancelled` remain successful tool responses. Service errors are transport-level
@@ -134,6 +136,24 @@ TTY checks prove a foreground terminal launch. They are **not authentication**:
 a same-user agent that also controls the terminal is outside this trust
 boundary. The existing `wl resume --approve` command remains available and
 unchanged.
+
+## Process ownership and recovery
+
+- The OS account and the terminal/process launched by the operator are the
+  boundary. Different MCP sessions under the same account are not distinct
+  security principals, and grants apply across a checkout rather than per
+  feature.
+- Launch only trusted clients with the checked-in command and absolute workspace
+  and config paths. A client name, process name, transport request ID, or shared
+  idempotency key is not a user identity.
+- A client tool confirmation is not a plan approval. Plan approval requires the
+  separate foreground `wl mcp approve` decision.
+- If a response is missing after a mutating call, inspect by feature ID or repeat
+  **only the same keyed start**. Never reissue a distinct start or blindly retry
+  an uncertain resume/cancel.
+- A transport failure is distinct from a business snapshot: `cancel_requested`
+  is recorded intent, `status=cancelled` is completion, and an uncertain effect
+  requires local inspection.
 
 ## Execution, cancellation and limits
 

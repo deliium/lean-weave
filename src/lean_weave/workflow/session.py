@@ -23,6 +23,7 @@ from lean_weave.config import AppConfig, load_config
 from lean_weave.errors import (
     ConfigError,
     LeanWeaveError,
+    ReviewRefusal,
     StateMissing,
     WorktreeError,
 )
@@ -94,11 +95,28 @@ class FeatureSession:
         source_cwd: Path | None = None,
         llm_provider: Any | None = None,
         backend: IsolationBackend | None = None,
+        scoped_manager: WorktreeManager | None = None,
     ) -> None:
         self._source_cwd = (source_cwd or Path.cwd()).resolve()
         self._llm_provider = llm_provider
         self._backend = backend
-        self._manager = WorktreeManager(self._source_cwd)
+        self._scoped = scoped_manager is not None
+        if scoped_manager is None:
+            self._manager = WorktreeManager(self._source_cwd)
+        else:
+            if not scoped_manager.scoped:
+                raise WorktreeError("invalid_scoped_manager")
+            try:
+                bound = preflight_repository(self._source_cwd)
+            except LeanWeaveError:
+                raise WorktreeError("invalid_scoped_manager") from None
+            if (
+                scoped_manager.source.root != bound.root
+                or scoped_manager.source.git_dir != bound.git_dir
+                or scoped_manager.source.common_dir != bound.common_dir
+            ):
+                raise WorktreeError("invalid_scoped_manager")
+            self._manager = scoped_manager
 
     def start(
         self,
@@ -125,7 +143,14 @@ class FeatureSession:
         manager = WorktreeManager(
             self._source_cwd,
             state_dir=loaded.config.workflow.state_dir,
+            scoped=self._scoped,
         )
+        if self._scoped and (
+            manager.source.root != self._manager.source.root
+            or manager.source.git_dir != self._manager.source.git_dir
+            or manager.source.common_dir != self._manager.source.common_dir
+        ):
+            raise WorktreeError("invalid_scoped_manager")
         self._manager = manager
         keyed = keyed_feature_id is not None
         if keyed:
@@ -141,93 +166,99 @@ class FeatureSession:
         else:
             provisioned = manager.create()
         feature_id = provisioned.feature_id
-        worktree = provisioned.identity.root
         try:
-            approval = self._build_approval(worktree, loaded.config, config_path)
-            selected_checks = self._select_checks(approval, check_ids)
-            policy = PlanPolicy(
-                approved_paths=frozenset(approval.write_allow),
-                approved_check_ids=frozenset(selected_checks),
-            )
-            authority = self._authority_digest(
-                loaded.config, approval, selected_checks
-            )
-            baseline = self._fingerprint(worktree, approval.write_allow)
-            if loaded.config.context.workflow_mode == "v1":
-                baseline_callback = lambda: baseline
-            else:
-                baseline_callback = lambda: self._fingerprint(
-                    worktree, approval.write_allow
+            # Hold the feature lease before freezing worktree-dependent
+            # approval, baseline, provider, state, or journal objects.
+            with manager.lease(feature_id) as leased:
+                provisioned = manager.revalidate_locked(leased)
+                worktree = provisioned.identity.root
+                approval = self._build_approval(worktree, loaded.config, config_path)
+                selected_checks = self._select_checks(approval, check_ids)
+                policy = PlanPolicy(
+                    approved_paths=frozenset(approval.write_allow),
+                    approved_check_ids=frozenset(selected_checks),
                 )
-            store = JsonCheckpointStore(worktree, state_dir=loaded.config.workflow.state_dir)
-            journal = JsonlMetricsCollector.from_config(loaded.config, root=worktree)
-            context = AppContext(
-                config=loaded.config,
-                config_source=loaded.source,
-                llm_provider=self._llm_provider,
-                state_store=store,
-                metrics_collector=journal,
-            )
-            owned = self._attach_owned_provider(
-                context,
-                journal,
-                transport=transport,
-                api_key=api_key or ("sk-offline-test" if transport is not None else None),
-                post_settlement_policy=post_settlement_policy,
-            )
-            try:
-                common = manager.source.common_dir
-
-                def cancel_check() -> bool:
-                    if keyed:
-                        return (
-                            read_cancel_marker_scoped(
-                                common,
-                                feature_id,
-                                expected_worktree_root=worktree,
-                            )
-                            is not None
-                        )
-                    return read_cancel_marker(common, feature_id) is not None
-
-                orchestrator = create_orchestrator(
+                authority = self._authority_digest(
+                    loaded.config, approval, selected_checks
+                )
+                baseline = self._fingerprint(worktree, approval.write_allow)
+                if loaded.config.context.workflow_mode == "v1":
+                    baseline_callback = lambda: baseline
+                else:
+                    baseline_callback = lambda: self._fingerprint(
+                        worktree, approval.write_allow
+                    )
+                store = JsonCheckpointStore(
+                    worktree, state_dir=loaded.config.workflow.state_dir
+                )
+                journal = JsonlMetricsCollector.from_config(
+                    loaded.config, root=worktree
+                )
+                context = AppContext(
+                    config=loaded.config,
+                    config_source=loaded.source,
+                    llm_provider=self._llm_provider,
+                    state_store=store,
+                    metrics_collector=journal,
+                )
+                owned = self._attach_owned_provider(
                     context,
-                    approval=approval,
-                    backend=self._backend,
-                    check_ids=selected_checks,
-                    plan_policy=policy,
-                    journal=journal,
-                    workspace_root=worktree,
-                    orchestrator_kwargs={
-                        "mode": exec_mode,
-                        "pinned_head": provisioned.identity.head,
-                        "baseline_fingerprint": baseline_callback,
-                        "binding_extra": lambda: {
-                            "ownership": provisioned.record.ownership.value,
-                            "branch": provisioned.record.branch,
-                            "worktree": str(worktree),
-                            "authority": authority,
-                        },
-                        "cancel_check": cancel_check,
-                        "authority_digest": authority,
-                    },
+                    journal,
+                    transport=transport,
+                    api_key=api_key
+                    or ("sk-offline-test" if transport is not None else None),
+                    post_settlement_policy=post_settlement_policy,
                 )
-                assert isinstance(orchestrator, MinimalWorkflowOrchestrator)
-                with manager.lease(feature_id):
-                    if keyed:
-                        manager.revalidate_scoped(feature_id)
+                try:
+                    common = manager.source.common_dir
+
+                    def cancel_check() -> bool:
+                        if keyed:
+                            return (
+                                read_cancel_marker_scoped(
+                                    common,
+                                    feature_id,
+                                    expected_worktree_root=worktree,
+                                )
+                                is not None
+                            )
+                        return read_cancel_marker(common, feature_id) is not None
+
+                    orchestrator = create_orchestrator(
+                        context,
+                        approval=approval,
+                        backend=self._backend,
+                        check_ids=selected_checks,
+                        plan_policy=policy,
+                        journal=journal,
+                        workspace_root=worktree,
+                        orchestrator_kwargs={
+                            "mode": exec_mode,
+                            "pinned_head": provisioned.identity.head,
+                            "baseline_fingerprint": baseline_callback,
+                            "binding_extra": lambda: {
+                                "ownership": provisioned.record.ownership.value,
+                                "branch": provisioned.record.branch,
+                                "worktree": str(worktree),
+                                "authority": authority,
+                            },
+                            "cancel_check": cancel_check,
+                            "authority_digest": authority,
+                        },
+                    )
+                    assert isinstance(orchestrator, MinimalWorkflowOrchestrator)
                     state = orchestrator.run_feature(feature_id, description.strip())
                     workflow = orchestrator.result(feature_id)
                     if workflow.status is WorkflowStatus.CANCELLED:
                         manager.consume_cancel_marker(feature_id)
-            finally:
-                self._close_owned(owned)
-            return self._view_from_state(
-                feature_id,
-                state,
-                workflow,
-                config_path=config_path,
-            )
+                finally:
+                    self._close_owned(owned)
+                return self._view_from_state(
+                    feature_id,
+                    state,
+                    workflow,
+                    config_path=config_path,
+                )
         except Exception:
             log.warning("[Session.start] feature=%s outcome=failed", feature_id)
             raise
@@ -243,135 +274,172 @@ class FeatureSession:
         strict_guard: Callable[[Any, Any], None] | None = None,
     ) -> FeatureView:
         safe = normalize_feature_id(feature_id)
-        initial = self._manager.lookup(safe)
-        if initial.phase != ProvisioningPhase.READY:
-            if initial.phase in {
-                ProvisioningPhase.ARCHIVED,
-                ProvisioningPhase.TOMBSTONE,
-            }:
-                return self._read_only_view(safe)
-            raise WorktreeError("feature_not_ready")
-        common = self._manager.source.common_dir
+        strict = strict_guard is not None or expected_plan_digest is not None
+        if not strict:
+            initial = self._manager.lookup(safe)
+            if initial.phase != ProvisioningPhase.READY:
+                if initial.phase in {
+                    ProvisioningPhase.ARCHIVED,
+                    ProvisioningPhase.TOMBSTONE,
+                }:
+                    return self._read_only_view(safe)
+                raise WorktreeError("feature_not_ready")
         with self._manager.lease(safe) as current:
-            provisioned = self._manager.revalidate_locked(current)
-            record = provisioned.record
-            worktree = provisioned.identity.root
-            # Terminal / inspection-only resume without config.
-            store = JsonCheckpointStore(worktree, state_dir=record.state_dir)
-            try:
-                envelope = store.load_checkpoint(safe)
-            except StateMissing:
-                raise WorktreeError("checkpoint_missing") from None
-            except LeanWeaveError:
-                raise WorktreeError("checkpoint_missing") from None
-            if strict_guard is not None:
-                strict_guard(envelope.state, envelope.control)
-            if envelope.state.stage in {Stage.DONE, Stage.FAILED}:
-                if (
-                    read_cancel_marker_scoped(
-                        common, safe, expected_worktree_root=worktree
-                    )
-                    is not None
-                ):
-                    clear_cancel_marker(common, safe)
-                return self._view_from_state(
-                    safe,
-                    envelope.state,
-                    project_result(envelope.state, envelope.control),
-                    config_path=config_path,
-                )
-            if (
-                read_cancel_marker_scoped(
-                    common, safe, expected_worktree_root=worktree
-                )
-                is not None
-            ):
-                # A durable cancel wins over a new dispatch when the owner is idle.
-                return self._finalize_cancelled_locked(current)
-            if config_path is None:
-                raise ConfigError("operator_config_required")
-            loaded = self._load_operator_config(config_path, worktree=worktree)
-            if loaded.config.workflow.state_dir != record.state_dir:
-                log.warning(
-                    "[Session.resume] feature=%s outcome=state_dir_drift",
-                    safe,
-                )
-                raise ConfigError("state_dir_drift")
-            approval = self._build_approval(worktree, loaded.config, config_path)
-            selected_checks = self._select_checks(approval, check_ids)
-            policy = PlanPolicy(
-                approved_paths=frozenset(approval.write_allow),
-                approved_check_ids=frozenset(selected_checks),
+            return self._resume_leased(
+                safe,
+                current,
+                config_path=config_path,
+                approve_token=approve_token,
+                check_ids=check_ids,
+                expected_plan_digest=expected_plan_digest,
+                strict_guard=strict_guard,
+                strict=strict,
             )
-            authority = self._authority_digest(
-                loaded.config, approval, selected_checks
-            )
-            # Recompute the live fingerprint at acceptance time. Reusing the saved
-            # value would make every post-pause edit silently acceptable.
-            baseline = self._fingerprint(worktree, approval.write_allow)
-            # Journal must follow the frozen routing state_dir, never a drifted config.
-            journal = JsonlMetricsCollector((worktree / record.state_dir).resolve())
-            context = AppContext(
-                config=loaded.config,
-                config_source=loaded.source,
-                llm_provider=self._llm_provider,
-                state_store=store,
-                metrics_collector=journal,
-            )
-            owned = self._attach_owned_provider(context, journal)
-            try:
-                def cancel_check() -> bool:
-                    return (
-                        read_cancel_marker_scoped(
-                            common,
-                            safe,
-                            expected_worktree_root=worktree,
-                        )
-                        is not None
-                    )
 
-                orchestrator = create_orchestrator(
-                    context,
-                    approval=approval,
-                    backend=self._backend,
-                    check_ids=selected_checks,
-                    plan_policy=policy,
-                    journal=journal,
-                    workspace_root=worktree,
-                    orchestrator_kwargs={
-                        "mode": envelope.control.mode,
-                        "pinned_head": record.base_commit,
-                        "baseline_fingerprint": lambda: self._fingerprint(
-                            worktree, approval.write_allow
-                        ),
-                        "binding_extra": lambda: {
-                            "ownership": record.ownership.value,
-                            "branch": record.branch,
-                            "worktree": str(worktree),
-                            "authority": authority,
-                        },
-                        "cancel_check": cancel_check,
-                        "authority_digest": authority,
-                    },
-                )
-                assert isinstance(orchestrator, MinimalWorkflowOrchestrator)
-                decision = None
-                if approve_token is not None:
-                    decision = {"kind": "approve_review", "token": approve_token}
-                    if expected_plan_digest is not None:
-                        decision["expected_plan_digest"] = expected_plan_digest
-                state = orchestrator.resume(safe, decision)
-                workflow = orchestrator.result(safe)
-                if workflow.status is WorkflowStatus.CANCELLED:
-                    self._manager.consume_cancel_marker(safe)
-            finally:
-                self._close_owned(owned)
+    def _resume_leased(
+        self,
+        safe: str,
+        current,
+        *,
+        config_path: Path | None,
+        approve_token: str | None,
+        check_ids: Sequence[str] | None,
+        expected_plan_digest: str | None,
+        strict_guard: Callable[[Any, Any, Any], None] | None,
+        strict: bool,
+    ) -> FeatureView:
+        try:
+            provisioned = self._manager.revalidate_locked(current)
+        except LeanWeaveError:
+            if strict:
+                raise ReviewRefusal("approval_conflict") from None
+            raise
+        record = provisioned.record
+        worktree = provisioned.identity.root
+        common = self._manager.source.common_dir
+        store = JsonCheckpointStore(worktree, state_dir=record.state_dir)
+        try:
+            envelope = (
+                store.load_checkpoint_scoped(safe)
+                if self._scoped
+                else store.load_checkpoint(safe)
+            )
+        except StateMissing:
+            if strict:
+                raise ReviewRefusal("approval_conflict") from None
+            raise WorktreeError("checkpoint_missing") from None
+        except LeanWeaveError:
+            if strict:
+                raise WorktreeError("state_unavailable") from None
+            raise WorktreeError("checkpoint_missing") from None
+        try:
+            marker = self._checked_marker(record)
+        except LeanWeaveError:
+            if strict:
+                raise ReviewRefusal("inspection_required") from None
+            raise WorktreeError("cancel_marker_corrupt") from None
+        if strict and marker is not None:
+            raise ReviewRefusal("approval_conflict")
+        if strict_guard is not None:
+            strict_guard(envelope.state, envelope.control, record)
+        if envelope.state.stage in {Stage.DONE, Stage.FAILED}:
+            if marker is not None:
+                self._clear_checked_marker(record)
             return self._view_from_state(
                 safe,
-                state,
-                workflow,
+                envelope.state,
+                project_result(envelope.state, envelope.control),
                 config_path=config_path,
+                control=envelope.control,
             )
+        if marker is not None:
+            # A durable cancel wins over a new dispatch when the owner is idle.
+            return self._finalize_cancelled_locked(current)
+        if config_path is None:
+            raise ConfigError("operator_config_required")
+        loaded = self._load_operator_config(config_path, worktree=worktree)
+        if loaded.config.workflow.state_dir != record.state_dir:
+            log.warning(
+                "[Session.resume] feature=%s outcome=state_dir_drift",
+                safe,
+            )
+            raise ConfigError("state_dir_drift")
+        approval = self._build_approval(worktree, loaded.config, config_path)
+        selected_checks = self._select_checks(approval, check_ids)
+        policy = PlanPolicy(
+            approved_paths=frozenset(approval.write_allow),
+            approved_check_ids=frozenset(selected_checks),
+        )
+        authority = self._authority_digest(
+            loaded.config, approval, selected_checks
+        )
+        # Recompute the live fingerprint at acceptance time. Reusing the saved
+        # value would make every post-pause edit silently acceptable.
+        baseline = self._fingerprint(worktree, approval.write_allow)
+        # Journal must follow the frozen routing state_dir, never a drifted config.
+        journal = JsonlMetricsCollector((worktree / record.state_dir).resolve())
+        context = AppContext(
+            config=loaded.config,
+            config_source=loaded.source,
+            llm_provider=self._llm_provider,
+            state_store=store,
+            metrics_collector=journal,
+        )
+        owned = self._attach_owned_provider(context, journal)
+        try:
+            def cancel_check() -> bool:
+                return (
+                    read_cancel_marker_scoped(
+                        common,
+                        safe,
+                        expected_worktree_root=worktree,
+                    )
+                    is not None
+                )
+
+            orchestrator = create_orchestrator(
+                context,
+                approval=approval,
+                backend=self._backend,
+                check_ids=selected_checks,
+                plan_policy=policy,
+                journal=journal,
+                workspace_root=worktree,
+                orchestrator_kwargs={
+                    "mode": envelope.control.mode,
+                    "pinned_head": record.base_commit,
+                    "baseline_fingerprint": lambda: self._fingerprint(
+                        worktree, approval.write_allow
+                    ),
+                    "binding_extra": lambda: {
+                        "ownership": record.ownership.value,
+                        "branch": record.branch,
+                        "worktree": str(worktree),
+                        "authority": authority,
+                    },
+                    "cancel_check": cancel_check,
+                    "authority_digest": authority,
+                },
+            )
+            assert isinstance(orchestrator, MinimalWorkflowOrchestrator)
+            decision = None
+            if approve_token is not None:
+                decision = {"kind": "approve_review", "token": approve_token}
+                if expected_plan_digest is not None:
+                    decision["expected_plan_digest"] = expected_plan_digest
+            state = orchestrator.resume(safe, decision)
+            workflow = orchestrator.result(safe)
+            if workflow.status is WorkflowStatus.CANCELLED:
+                self._manager.consume_cancel_marker(safe)
+        finally:
+            self._close_owned(owned)
+        return self._view_from_state(
+            safe,
+            state,
+            workflow,
+            config_path=config_path,
+            control=envelope.control,
+        )
 
     def status(self, feature_id: str) -> FeatureView:
         return self._read_only_view(feature_id)
@@ -469,10 +537,20 @@ class FeatureSession:
         }:
             self._manager.publish_cancel_scoped(safe)
             return self._read_only_view(safe)
+        if self._scoped:
+            try:
+                self._manager.revalidate_scoped(safe)
+            except LeanWeaveError:
+                raise WorktreeError("cancel_requires_inspection") from None
         try:
-            JsonCheckpointStore(
+            store = JsonCheckpointStore(
                 Path(record.worktree_root), state_dir=record.state_dir
-            ).load_checkpoint(safe)
+            )
+            (
+                store.load_checkpoint_scoped(safe)
+                if self._scoped
+                else store.load_checkpoint(safe)
+            )
         except StateMissing:
             # Admitted but never checkpointed: leave a durable intent marker.
             self._manager.publish_cancel_scoped(safe)
@@ -496,20 +574,35 @@ class FeatureSession:
         safe = record.feature_id
         if record.phase != ProvisioningPhase.READY:
             return self._read_only_view(safe)
-        store = JsonCheckpointStore(Path(record.worktree_root), state_dir=record.state_dir)
+        if self._scoped:
+            # Revalidate live identity under the very lease used to finalize.
+            try:
+                record = self._manager.revalidate_locked(record).record
+            except LeanWeaveError:
+                raise WorktreeError("cancel_requires_inspection") from None
+        store = JsonCheckpointStore(
+            Path(record.worktree_root), state_dir=record.state_dir
+        )
         try:
-            envelope = store.load_checkpoint(safe)
+            envelope = (
+                store.load_checkpoint_scoped(safe)
+                if self._scoped
+                else store.load_checkpoint(safe)
+            )
         except StateMissing:
             self._manager.publish_cancel_scoped(safe)
             return self._read_only_view(safe)
         except LeanWeaveError:
             raise WorktreeError("cancel_requires_inspection") from None
+        marker = self._checked_marker(record)
         if envelope.state.stage in {Stage.DONE, Stage.FAILED}:
-            clear_cancel_marker(self._manager.source.common_dir, safe)
+            if marker is not None:
+                self._clear_checked_marker(record)
             return self._view_from_state(
                 safe,
                 envelope.state,
                 project_result(envelope.state, envelope.control),
+                control=envelope.control,
             )
         if any(
             getattr(envelope.control, name, None) is not None
@@ -526,13 +619,33 @@ class FeatureSession:
         envelope.control.terminal_reason = "cancelled"
         envelope.control.inflight_stage = None
         store.save_checkpoint(envelope.state, envelope.control)
-        clear_cancel_marker(self._manager.source.common_dir, safe)
+        if marker is not None:
+            self._clear_checked_marker(record)
         log.info("[Session.cancel] feature=%s outcome=idle_terminal", safe)
         return self._view_from_state(
             safe,
             envelope.state,
             project_result(envelope.state, envelope.control),
+            control=envelope.control,
         )
+
+    def _checked_marker(self, record) -> dict[str, str] | None:
+        try:
+            if self._scoped:
+                return read_cancel_marker_scoped(
+                    self._manager.source.common_dir,
+                    record.feature_id,
+                    expected_worktree_root=Path(record.worktree_root),
+                )
+            return read_cancel_marker(
+                self._manager.source.common_dir, record.feature_id
+            )
+        except LeanWeaveError:
+            raise WorktreeError("cancel_requires_inspection") from None
+
+    def _clear_checked_marker(self, record) -> None:
+        self._checked_marker(record)
+        clear_cancel_marker(self._manager.source.common_dir, record.feature_id)
 
     def _clear_stale_marker(self, feature_id: str) -> None:
         marker = read_cancel_marker(self._manager.source.common_dir, feature_id)
@@ -582,6 +695,7 @@ class FeatureSession:
             root = Path(archive_path)
             expected = workspace_identity(worktree)
             archived = True
+        control = None
         if record.phase in {ProvisioningPhase.READY, ProvisioningPhase.ARCHIVED, ProvisioningPhase.TOMBSTONE}:
             try:
                 store = JsonCheckpointStore(
@@ -589,14 +703,30 @@ class FeatureSession:
                     state_dir=record.state_dir,
                     expected_workspace=expected,
                 )
-                envelope = store.load_checkpoint(safe)
+                envelope = (
+                    store.load_checkpoint_scoped(safe)
+                    if self._scoped
+                    else store.load_checkpoint(safe)
+                )
                 state = envelope.state
+                control = envelope.control
                 workflow = project_result(envelope.state, envelope.control)
             except LeanWeaveError:
                 workflow = None
-        modified, change_state, change_summary = self._changes(record, archived=archived)
+        if self._scoped:
+            modified, change_state, change_summary = (
+                ((), "archived", "live diff unavailable")
+                if archived
+                else ((), "unavailable", "scoped diff unavailable")
+            )
+        else:
+            modified, change_state, change_summary = self._changes(
+                record, archived=archived
+            )
         cancel_requested = (
-            read_cancel_marker(self._manager.source.common_dir, safe) is not None
+            self._checked_marker(record) is not None
+            if self._scoped
+            else read_cancel_marker(self._manager.source.common_dir, safe) is not None
         )
         if state is None:
             return FeatureView(
@@ -626,6 +756,7 @@ class FeatureSession:
             cancel_requested=cancel_requested,
             archived=archived,
             archive_path=archive_path,
+            control=control,
         )
 
     def _changes(
@@ -670,6 +801,7 @@ class FeatureSession:
         cancel_requested: bool = False,
         archived: bool = False,
         archive_path: str | None = None,
+        control: Any | None = None,
     ) -> FeatureView:
         record = None
         try:
@@ -680,13 +812,28 @@ class FeatureSession:
         except LeanWeaveError:
             pass
         if record is not None and change_state == "unknown":
-            modified, change_state, change_summary = self._changes(
-                record, archived=archived
-            )
+            if self._scoped:
+                change_state, change_summary = (
+                    ("archived", "live diff unavailable")
+                    if archived
+                    else ("unavailable", "scoped diff unavailable")
+                )
+            else:
+                modified, change_state, change_summary = self._changes(
+                    record, archived=archived
+                )
         if record is not None:
-            cancel_requested = cancel_requested or (
-                read_cancel_marker(self._manager.source.common_dir, feature_id) is not None
-            )
+            if self._scoped:
+                marker = read_cancel_marker_scoped(
+                    self._manager.source.common_dir,
+                    feature_id,
+                    expected_worktree_root=Path(record.worktree_root),
+                )
+            else:
+                marker = read_cancel_marker(
+                    self._manager.source.common_dir, feature_id
+                )
+            cancel_requested = cancel_requested or marker is not None
         status = workflow.status.value if workflow is not None else state.stage.value
         reason = workflow.reason if workflow is not None else ""
         token = None
@@ -695,30 +842,31 @@ class FeatureSession:
         store_root = Path(worktree_path) if worktree_path else None
         if archived and archive_path:
             store_root = Path(archive_path)
-        if store_root is not None and record is not None:
+        if control is None and store_root is not None and record is not None and not self._scoped:
             try:
                 expected = (
                     workspace_identity(Path(record.worktree_root))
                     if archived
                     else None
                 )
-                envelope = JsonCheckpointStore(
+                control = JsonCheckpointStore(
                     store_root,
                     state_dir=record.state_dir,
                     expected_workspace=expected,
-                ).load_checkpoint(feature_id)
-                gate = envelope.control.review_gate
-                if gate is not None and not gate.accepted and state.plan is not None:
-                    digest = gate.plan_digest
-                    token = gate.token
-                    if token is not None:
-                        command = (
-                            f"wl --config {config_path} resume {feature_id} --approve {token}"
-                            if config_path is not None
-                            else f"wl --config <operator-config> resume {feature_id} --approve {token}"
-                        )
+                ).load_checkpoint(feature_id).control
             except LeanWeaveError:
-                pass
+                control = None
+        if control is not None and state.plan is not None:
+            gate = control.review_gate
+            if gate is not None and not gate.accepted:
+                digest = gate.plan_digest
+                token = gate.token
+                if token is not None:
+                    command = (
+                        f"wl --config {config_path} resume {feature_id} --approve {token}"
+                        if config_path is not None
+                        else f"wl --config <operator-config> resume {feature_id} --approve {token}"
+                    )
         if digest is None and state.plan is not None:
             digest = plan_digest(state.plan)
         plan_goal = state.plan.goal if state.plan is not None else None
@@ -819,17 +967,21 @@ class FeatureSession:
 
     def _load_operator_config(self, config_path: Path, *, worktree: Path | None = None):
         resolved = self._validate_operator_config_path(config_path, worktree=worktree)
-        loaded = load_config(resolved, required=True)
+        loaded = load_config(resolved, required=True, scoped=self._scoped)
         log.debug("[Session.config] outcome=loaded")
         return loaded
 
     def _validate_operator_config_path(
         self, config_path: Path, *, worktree: Path | None = None
     ) -> Path:
+        if self._scoped and not config_path.is_absolute():
+            raise ConfigError("operator_config_invalid")
         try:
             resolved = config_path.resolve(strict=True)
         except (OSError, RuntimeError) as exc:
             raise ConfigError("operator_config_unreadable") from exc
+        if self._scoped and resolved != config_path:
+            raise ConfigError("operator_config_invalid")
         if not resolved.is_file() or resolved.is_symlink():
             # Reject symlink config files for provenance clarity.
             try:

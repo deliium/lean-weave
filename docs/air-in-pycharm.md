@@ -194,7 +194,9 @@ The command requires a controlling terminal and prints the ordered plan. Only th
 exact typed confirmation is accepted; declining leaves the pending gate untouched.
 A pending `resume` cannot accept a gate. Never capture, paste, or automate an
 approval token. Air's "allow once"/"allow always" decisions authorize only agent
-tool requests; they never approve a Lean Weave plan.
+tool requests; they never approve a Lean Weave plan. The shared
+[authority matrix](integration-api.md#authority-matrix) applies unchanged to Air;
+this guide's Air live-use disposition remains **NOT VERIFIED**.
 
 ## Repository and worktree identity
 

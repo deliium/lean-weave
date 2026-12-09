@@ -1278,6 +1278,15 @@ class MinimalWorkflowOrchestrator:
                 raise ReviewRefusal("approval_conflict")
             self._interrupt(refusal)
             return False
+        if strict:
+            # A cancellation intent that arrives during acceptance must win over
+            # consuming the gate.
+            try:
+                cancel_requested = self._cancel_requested()
+            except _CancelProbeError:
+                raise ReviewRefusal("inspection_required") from None
+            if cancel_requested:
+                raise ReviewRefusal("approval_conflict")
         control.review_gate = gate.model_copy(update={"accepted": True, "token": None})
         self._persist()
         log.info("[Orchestrator.resume] feature=%s outcome=review_accepted", state.feature_id)

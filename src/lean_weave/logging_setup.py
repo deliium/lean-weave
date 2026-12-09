@@ -31,6 +31,17 @@ def resolve_log_level(explicit: str | None = None) -> int:
     return level
 
 
+def configured_secret_values(secret_env_names: Sequence[str]) -> tuple[str, ...]:
+    """Return nonempty environment values for the configured secret names."""
+
+    values: list[str] = []
+    for name in secret_env_names:
+        secret = os.getenv(name)
+        if secret:
+            values.append(secret)
+    return tuple(values)
+
+
 class SecretRedactionFilter(logging.Filter):
     def __init__(self, secret_env_names: Sequence[str] = ("DEEPSEEK_API_KEY",)):
         super().__init__()
@@ -46,10 +57,8 @@ class SecretRedactionFilter(logging.Filter):
             return type(value)(self.redact(item) for item in value)
         if not isinstance(value, str):
             return value
-        for name in self.secret_env_names:
-            secret = os.getenv(name)
-            if secret:
-                value = value.replace(secret, "[REDACTED]")
+        for secret in configured_secret_values(self.secret_env_names):
+            value = value.replace(secret, "[REDACTED]")
         value = re.sub(
             r"(?i)(authorization[\"']?\s*[:=]\s*)bearer\s+[^\s,;}]+",
             r"\1[REDACTED]", value,
