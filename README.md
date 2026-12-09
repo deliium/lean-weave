@@ -67,6 +67,7 @@ uv run wl feature --help
 | [Benchmarks](docs/benchmarks.md) | Installed run/compare/report, thresholds, fixture corpus, live limits, V2 protocol |
 | [V2 readiness](docs/v2-readiness.md) | V2 end-to-end validation, token/retrieval/cache evidence, verdict and risks |
 | [V2 release evidence](docs/v2-release-evidence.md) | Clean-build binding, blind holdout protocol, offline/live dispositions, decide gates |
+| [V3 readiness](docs/v3-readiness.md) | Cross-client compatibility, matched parity, measurements, and V3 assessment |
 | [MVP 1 readiness](docs/mvp1-readiness.md) | Offline/live/safety verdicts and evidence links |
 
 ### Agent artifacts
