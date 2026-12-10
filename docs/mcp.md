@@ -249,6 +249,7 @@ internal tests are not formal release evidence.
 
 - [OpenCode client](opencode.md) — opt-in project config, permissions, review and recovery
 - [JetBrains Air in PyCharm](air-in-pycharm.md) — Air registration, identity, approval and recovery
+- [V4 execution contracts](v4-execution-contracts.md) — why there is no Lean Weave ACP agent (V4-08 NO-GO)
 - [Integration API](integration-api.md) — the public service behind every tool
 - [CLI reference](cli.md) — `wl mcp serve` and `wl mcp approve`
 - [Worktree workflow](worktree-workflow.md) — isolation, approvals, cancellation

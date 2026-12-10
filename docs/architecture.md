@@ -299,7 +299,9 @@ background workers, multi-agent routers, or nested AI Factory agent launchers.
 Optional post-MVP MCP/ACP adapters are permitted only under
 [ADR-005](../.ai-factory/adr/ADR-005-optional-external-client-protocol-adapters.md);
 they live outside the core and delegate to `FeatureService` (see
-[Local MCP adapter](mcp.md)).
+[Local MCP adapter](mcp.md)). A custom Lean Weave ACP agent remains **NO-GO**
+under [V4-08](v4-execution-contracts.md#61-follow-up-v4-08-custom-acp-agent-2026-12-10);
+use the existing MCP edge with a compatible host agent when needed.
 
 ## ADRs
 
@@ -317,6 +319,7 @@ they live outside the core and delegate to `FeatureService` (see
 - [CLI Reference](cli.md) — commands, context preview, configuration
 - [Integration API](integration-api.md) — scoped Python service over the same session
 - [Local MCP adapter](mcp.md) — optional local stdio adapter and terminal approval
+- [V4 execution contracts](v4-execution-contracts.md) — OMP/Herdr/worker/ACP dispositions
 - [Standalone code tools](code-tools.md) — reads, patches, checks, Git metadata
 - [Token budget principles](../.ai-factory/references/v1-01-token-budget-principles.md) — ContextProvider rules
 - [MVP 1 acceptance criteria](../.ai-factory/references/v1-01-mvp1-acceptance-criteria.md) — architecture gate checklist

@@ -22,6 +22,7 @@ example is inert and must be merged by the operator.
 | PyCharm 2026.3 | Vendor-documented availability | Air is bundled; enable it under **Settings → Plugins**. |
 | Observed local inventory | Observed, not a live Air run | PyCharm `2026.3.0.2` (build `263.7307.351`) with the bundled `air-plugin` on Linux; OpenCode `v2.4.6` present. |
 | Live Air interoperability | **NOT VERIFIED** | No Air session, agent handoff, wire negotiation, or model call was exercised for this guide. See [Live smoke procedure](#live-smoke-procedure). |
+| Custom Lean Weave ACP agent | **NO-GO** (V4-08) | Existing MCP + compatible agents cover the needed feature path; no measured ACP-only gap. See [V4 execution contracts §6.1](v4-execution-contracts.md#61-follow-up-v4-08-custom-acp-agent-2026-12-10). |
 
 ### Recorded evidence (2026-12-09)
 
@@ -368,6 +369,7 @@ None of these is evidence of Air tool delivery.
 
 - [Local MCP adapter](mcp.md) — grants, tool contracts, approval and transport
 - [OpenCode client](opencode.md) — a separately verified native-client setup
+- [V4 execution contracts](v4-execution-contracts.md) — ACP/OMP/Herdr dispositions, including V4-08 NO-GO
 - [Integration API](integration-api.md) — start, status, resume, cancel
 - [Worktree workflow](worktree-workflow.md) — isolation, approvals, cleanup
 - [CLI reference](cli.md) — `wl mcp serve` and `wl mcp approve`

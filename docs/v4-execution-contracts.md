@@ -2,7 +2,7 @@
 
 **Plan:** [`v4-01-execution-contracts`](../.ai-factory/plans/v4-01-execution-contracts/index.md)
 **Milestone:** V4 — Agent Execution Interoperability (plan-local link; the audited roadmap does not yet list it)
-**Decision:** **GO** for this audit and the existing Python execution path. **ALREADY COVERED** for MCP-based feature control. **NO-GO** for a direct OMP executor, Herdr bridge, native worker, and ACP adapter.
+**Decision:** **GO** for this audit and the existing Python execution path. **ALREADY COVERED** for MCP-based feature control. **NO-GO** for a direct OMP executor, Herdr bridge, native worker, and ACP adapter. V4-08 reconfirmed the custom ACP-agent **NO-GO** (§6.1).
 **Scope:** documentation and offline verification only. No public DTO, runtime adapter, dependency, worktree, ledger, or lifecycle change.
 
 This document records an internal engineering audit. It is not a live-provider
@@ -401,10 +401,29 @@ reopen a runtime option only for a verified unmet requirement, with the
 prerequisites above and separately approved authority. An external engine's
 after-the-fact counters cannot enforce a shared budget.
 
-Roadmap note: `.ai-factory/ROADMAP.md` does not list the V4 milestone. The plan
-declares this a plan-local linkage and does not change governance, so this audit
-does not edit the roadmap. Run `/aif-roadmap` if V4 should become a tracked
-milestone.
+### 6.1 Follow-up: V4-08 custom ACP agent (2026-12-10)
+
+[`v4-08-acp-agent`](../.ai-factory/plans/v4-08-acp-agent/index.md) rechecked the
+ACP gate on HEAD `3e18166` and closed **NO-GO** for a Lean Weave ACP agent.
+Native CLI/Python/MCP feature control remains **ALREADY COVERED**. No runtime,
+dependency, or public contract change shipped.
+
+| Lane | Disposition |
+|---|---|
+| Custom Python ACP adapter over `FeatureService` | **NO-GO** — no named, measured gap over existing `wl`/Python/MCP paths |
+| OMP `19.4.9` / OpenCode `2.5.1` ACP initialize | Observed protocol v1 handshake/EOF only; not a Lean Weave product surface |
+| OMP ACP → Lean Weave MCP discovery/calls | **UNVERIFIED** — inconclusive; neither pass nor proven incompatibility |
+| Real JetBrains Air handoff | **UNVERIFIED** — still blocks any GO; does not by itself justify a custom agent |
+| Offline native control (MCP stdio/parity, control, context lifecycle, dependency policy) | **89 passed**, 5 known V1 coverage warnings; 0 live provider sends |
+
+Reopening requires a concrete ACP-only operation with a comparable fixture and
+oracle, a pinned real-Air live smoke pass under
+[air-in-pycharm.md](air-in-pycharm.md#live-smoke-procedure), measured advantage,
+and separate ADR-005 activation approval. See the plan's
+[Phase 2 reopening sequence](../.ai-factory/plans/v4-08-acp-agent/phase-02-stage-disposition.md#reopening-sequence).
+
+Roadmap note: V4 remains an open roadmap milestone for broader interoperability
+work; this ACP stage does not close or edit it.
 
 ## 7. Reproduction notes
 
@@ -429,6 +448,7 @@ savings are claimed.
 
 - [Integration API](integration-api.md)
 - [Local MCP adapter](mcp.md)
+- [JetBrains Air in PyCharm](air-in-pycharm.md)
 - [V3 client-integration readiness](v3-readiness.md)
 - [V2 release evidence](v2-release-evidence.md)
 - [ADR-005](../.ai-factory/adr/ADR-005-optional-external-client-protocol-adapters.md)
