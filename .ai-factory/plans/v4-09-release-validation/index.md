@@ -6,7 +6,7 @@
 - Branch: `main` (existing)
 - Created: 2026-12-11
 - Audited HEAD: `f6db53500c8e7bcdc029ba47f419d2ef58601277` (tree `733b74fa58c9d16501632b310a5c03be47c35daa`)
-- Status: **Planned — internal offline validation; candidate readiness and real cost not yet evaluated**
+- Status: **Closed — internal GO for native CLI/Python and optional local MCP on candidate `cb0c189`; live OMP cost NOT EVALUATED; managed OMP/Herdr/ACP remain NO-GO.** Stage record: [`docs/v4-release-validation.md`](../../../docs/v4-release-validation.md).
 
 ## Capability Inventory and Overlap
 
@@ -143,16 +143,16 @@ Authority: Original Request defines scope and approval gates; [RULES.md](../../R
 ## Tasks
 
 ### Phase 1: Candidate and full offline suite
-- [ ] Task 1: Bind the wheel and full offline suite ([details](phase-01-candidate-and-offline-suite.md#task-1-bind-the-wheel-and-full-offline-suite))
+- [x] Task 1: Bind the wheel and full offline suite ([details](phase-01-candidate-and-offline-suite.md#task-1-bind-the-wheel-and-full-offline-suite))
 
 ### Phase 2: Installed wheel and V3 authority parity
-- [ ] Task 2: Verify installed entry points and V3 authority parity ([details](phase-02-installed-and-v3-parity.md#task-2-verify-installed-entry-points-and-v3-authority-parity)) (depends on 1)
+- [x] Task 2: Verify installed entry points and V3 authority parity ([details](phase-02-installed-and-v3-parity.md#task-2-verify-installed-entry-points-and-v3-authority-parity)) (depends on 1)
 
 ### Phase 3: Scripted baselines and optional vendor eligibility
-- [ ] Task 3: Measure paired toy baselines and classify vendor lanes ([details](phase-03-offline-baselines.md#task-3-measure-paired-toy-baselines-and-classify-vendor-lanes)) (depends on 1, 2)
+- [x] Task 3: Measure paired toy baselines and classify vendor lanes ([details](phase-03-offline-baselines.md#task-3-measure-paired-toy-baselines-and-classify-vendor-lanes)) (depends on 1, 2)
 
 ### Phase 4: Cost gate and ordered disposition
-- [ ] Task 4: Resolve cost eligibility and record readiness with rollback ([details](phase-04-cost-and-disposition.md#task-4-resolve-cost-eligibility-and-record-readiness-with-rollback)) (requires dispositions for 1, 2, 3)
+- [x] Task 4: Resolve cost eligibility and record readiness with rollback ([details](phase-04-cost-and-disposition.md#task-4-resolve-cost-eligibility-and-record-readiness-with-rollback)) (requires dispositions for 1, 2, 3)
 
 ## Definition of Done
 
