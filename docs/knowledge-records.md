@@ -324,6 +324,10 @@ always `inferred`; the other supported kinds may be `verified`.
   source; a row is never accepted on disk evidence alone.
 - The default `wl` CLI, `FeatureService`, orchestrator, retriever, packer,
   index, context cache and repository map never construct or call the store.
+- Opting out and rolling back means omitting the explicit `extract_evidence` /
+  `KnowledgeStore` call: there is no product config toggle. Existing retained
+  observations may be left unused; an owner may clear its own namespace with
+  `prune(keep_latest=0)` without touching user caches, workflow state or Git.
 
 ### V5-03 offline disposition
 
