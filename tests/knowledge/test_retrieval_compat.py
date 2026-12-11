@@ -442,9 +442,37 @@ def test_default_and_opt_in_workflows_never_invoke_projection(
     )
     monkeypatch.setattr("lean_weave.knowledge.projection.require_current", forbidden)
     monkeypatch.setattr("lean_weave.knowledge.projection.project_hit", forbidden)
+    monkeypatch.setattr(
+        "lean_weave.knowledge.extraction.extract_evidence", forbidden
+    )
 
-    for mode in ("v1", "v2"):
-        case = prepare_case("single_file_feature", tmp_path / mode, context_mode=mode)
+    from lean_weave.context.packer import ContextPacker
+
+    original = ContextPacker.open_scoped
+
+    def spy(self, request, **kwargs):  # type: ignore[no-untyped-def]
+        result, outcome, session = original(self, request, **kwargs)
+        if request.level == "l1" and result.status == "ready" and result.pack is not None:
+            observed.append(result.pack.dependency_coverage is not None)
+        return result, outcome, session
+
+    observed: list[bool] = []
+    monkeypatch.setattr(ContextPacker, "open_scoped", spy)
+
+    arms = [
+        ("v1", None, None),
+        ("v2", "v2", None),
+        ("v2dep", "v2", {"dependency_coverage": {"enabled": True}}),
+    ]
+    seen: dict[str, list[bool]] = {}
+    for mode, context_mode, context_extra in arms:
+        observed.clear()
+        case = prepare_case(
+            "single_file_feature",
+            tmp_path / mode,
+            context_mode=context_mode,
+            context_extra=context_extra,
+        )
         transport = ScriptedTransport(success_script(case.manifest, case.shadow))
         install_gateway_transport(monkeypatch, transport)
         bind_feature_session(monkeypatch, case.origin)
@@ -457,3 +485,10 @@ def test_default_and_opt_in_workflows_never_invoke_projection(
         )
         assert result.exit_code == 0, result.stdout + result.stderr
         assert parse_view(result.stdout)["status"] == "success"
+        seen[mode] = list(observed)
+
+    assert seen["v1"] == []
+    assert seen["v2"]
+    assert not any(seen["v2"])
+    assert seen["v2dep"]
+    assert any(seen["v2dep"])

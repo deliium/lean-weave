@@ -61,6 +61,118 @@ record = require_current(repo, record, source_paths=("src/lean_weave/context/mod
 `source_paths` is always supplied by the trusted host. It is never resolved from
 a record, hit, model, configuration or protocol input.
 
+## Deterministic extraction
+
+`extract_evidence` is a separate explicit call over trusted source and entry
+paths. It returns one transient `EvidenceBatch` built from a single checked
+retrieval scan; it is not a v1 `KnowledgeRecord`, a wire format, a cache entry or
+a workflow hook.
+
+```python
+from pathlib import Path
+
+from lean_weave.context.repository import Repository
+from lean_weave.knowledge.extraction import extract_evidence
+
+repo = Repository(Path("."), strict_source=True)
+batch = extract_evidence(
+    repo,
+    source_paths=(
+        "pyproject.toml",
+        "src/lean_weave/code_index/identity.py",
+        "tests/code_index/test_identity.py",
+    ),
+    entry_paths=(
+        "pyproject.toml",
+        "src/lean_weave/code_index/identity.py",
+    ),
+)
+```
+
+- `source_paths` is the exact admitted scope: `.py`/`.pyi` under `src/` or
+  `tests/`, plus the root `pyproject.toml`. At most 64 paths.
+- `entry_paths` selects the files whose public declarations are inventoried. It
+  is a subset of `source_paths` and is capped at 16.
+- `read_filter` is optional. It must be side-effect free and return an actual
+  `bool`; it is applied before body admission and once more to every admitted
+  path immediately before the final witnesses run. A raised exception or a
+  non-Boolean return refuses with `scope_unavailable`.
+
+### Evidence kinds
+
+| Kind | Meaning |
+|---|---|
+| `file_anchor` | one whole-file pointer, or a null-span pointer for an empty file |
+| `declared_signature` | a selected public top-level declaration or direct public method, with the V2 signature, qualified name and symbol kind |
+| `export_name` | one identifier from a literal module-level `__all__`; it does not prove a resolved export |
+| `import_header` | the complete direct module-level import statement range |
+| `raise_expression` | the callee or name spelling of one selected function's `raise Name`, `raise qualified.Name` or direct call form |
+| `config_key` | presence of one fixed `pyproject.toml` key; values are never copied |
+| `static_import` | one resolved map relation from a whole import header to the target module's file anchor |
+| `static_reference_candidate` | one representative checked analyzer candidate, with relation label, use line and depth |
+| `test_association` | a direct test-body use that also passes the AST and symbol-table binding checks |
+
+Qualified names are `module.local_name` (or just the local name when the module
+is empty) and describe syntax only, not an import guarantee. `declared_signature`
+uses `SymbolKind` values (`class`, `function`, `async_function`, `method`,
+`async_method`). A file with no definitions still contributes a `file_anchor`.
+
+`pyproject.toml` uses the whole-file anchor because `tomllib` exposes no source
+positions. Only `project.requires-python`, `project.dependencies`,
+`project.optional-dependencies`, `project.scripts` and
+`build-system.build-backend` are reported. Runtime YAML, `.env` and
+`.lean-weave` stay outside the scope.
+
+### Candidates versus direct associations
+
+The V2 dependency analyzer is deliberately partial. A
+`static_reference_candidate` reports a representative candidate with checked
+coordinates; it is not a guaranteed binding and is not an exhaustive reference
+list. A `test_association` requires a link from exactly that test seed to a
+selected public top-level declaration, an exact AST load at the analyzer's
+line/column, and a unique `symtable` table where the root is an implicit global.
+Parameters, closure locals, any function-local assignment, defaults, decorators,
+nested definitions and comprehension boundaries do not qualify. Missing or
+non-unique bindings for an otherwise plausible use produce
+`test_binding_unknown`.
+
+Lexical nomination for tests is in-process (`allow_subprocess=False`); extraction
+never invokes `rg` or another subprocess. Nomination does not prove a test
+association. Analyzer uncertainty (`dependency_uncertain:*`,
+`dependency_analysis_limit`, `import_unresolved`, `import_ambiguous`,
+`raise_target_unknown`, `export_list_unknown`) is returned as typed issues and
+never promoted by name, rank or spelling.
+
+### Semantics that remain unknown
+
+Every observation asserts only that the witnessed syntax or relation appears in
+the checked scope at the reported coordinates. Extraction does not establish
+runtime behavior, exception identity or propagation, reachability, invariants,
+side effects, dependency resolution at runtime, test collection or test
+outcomes, rationale, or release readiness. Claims that require synthesis stay
+unverified until a separate source-backed review. Extraction never calls a
+provider, executes workspace code or runs tests.
+
+### Retry and limits
+
+Re-run `extract_evidence` after any source, test, config or fixture change; that
+produces a new `scope_revision`. A changed raw newline also changes the
+revision, and a rename changes the qualified names. The batch is never updated
+in place or relabeled as current.
+
+Caps are 2 MiB of admitted raw scope bytes, 4,096 definition facts, 256 unique
+pointers, 256 observations, 256 issues, 16,384 visited AST nodes per Python
+file, 32 source seeds, 32 test seeds and 128 KiB of compact result metadata.
+Required items are never trimmed: exceeding a cap refuses atomically with
+`record_limit`. A denied/missing path or inconsistent derived span is
+`evidence_unknown`; a lost checkout witness, incomplete scan or changed policy
+is `scope_unavailable`; malformed public inputs are `invalid_input`.
+
+This is implementation and development evidence only. It is not a benchmark,
+a provider billing receipt, an independent evaluation or a release
+certification. Normal V1 and opt-in V2 behavior does not import or call
+extraction.
+
 ## Scope and caps
 
 - Only explicit checkout-relative `.py`/`.pyi` paths under `src/` or `tests/` in

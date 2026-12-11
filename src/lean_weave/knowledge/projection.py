@@ -7,11 +7,12 @@ and keeps identity separate from the location and revision that prove it.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import re
 import time
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 from pydantic import (
     BaseModel,
@@ -437,18 +438,21 @@ def _build_record(
     return _with_scope_revision(base, revision)
 
 
-def _project(
+@contextlib.contextmanager
+def _checked_projection(
     repository: Repository,
-    selector: KnowledgeSelector,
     requested: tuple[str, ...],
     read_filter: Callable[[str], bool] | None,
-) -> KnowledgeRecord:
+) -> Iterator[tuple[SourceScan, tuple[FileSnapshot, ...], str, str]]:
+    """Open one checked retrieval scan and keep its witnesses live.
+
+    The caller builds and validates its result inside the context. Final
+    checkout, policy and content witnesses run only after a normal exit, so a
+    refused result never races a changed source into a caller.
+    """
+
     if not repository.strict_source:
         raise _refuse("scope_unavailable")
-    if not isinstance(selector, KnowledgeSelector):
-        raise _refuse("invalid_input")
-    if selector.path not in requested:
-        raise _refuse("invalid_input")
     _check_repository_limits(repository)
     try:
         checkout = resolve_checkout(repository.root)
@@ -462,10 +466,7 @@ def _project(
             _check_limits(scan)
             snapshots = _admitted_scope(scan, requested)
             revision = _scope_revision(checkout.key, scan, snapshots)
-            record = _build_record(selector, snapshots, checkout.key, revision)
-            # Cap before the final witness checks so a refused record never
-            # races a changed source into a caller.
-            encode_record(record)
+            yield scan, snapshots, checkout.key, revision
             try:
                 live = resolve_checkout(repository.root)
             except CodeIndexError:
@@ -474,7 +475,6 @@ def _project(
                 raise _refuse("scope_unavailable")
             if not scan.matches_retrieval_policy(repository) or not scan.revalidate():
                 raise _refuse("scope_unavailable")
-            return record
     except KnowledgeError:
         raise
     except ContextScanError:
@@ -489,6 +489,31 @@ def _project(
         raise _refuse("record_limit") from None
     except (OSError, RuntimeError, ValueError):
         raise _refuse("scope_unavailable") from None
+
+
+def _project(
+    repository: Repository,
+    selector: KnowledgeSelector,
+    requested: tuple[str, ...],
+    read_filter: Callable[[str], bool] | None,
+) -> KnowledgeRecord:
+    if not repository.strict_source:
+        raise _refuse("scope_unavailable")
+    if not isinstance(selector, KnowledgeSelector):
+        raise _refuse("invalid_input")
+    if selector.path not in requested:
+        raise _refuse("invalid_input")
+    with _checked_projection(repository, requested, read_filter) as (
+        _scan,
+        snapshots,
+        checkout_key,
+        revision,
+    ):
+        record = _build_record(selector, snapshots, checkout_key, revision)
+        # Cap before the final witness checks so a refused record never races
+        # a changed source into a caller.
+        encode_record(record)
+        return record
 
 
 def _selector_from_record(record: KnowledgeRecord) -> KnowledgeSelector:

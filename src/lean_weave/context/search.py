@@ -373,12 +373,15 @@ def search_snapshot_literals(
     expanded: Sequence[str],
     *,
     on_match: LiteralMatchCallback | None = None,
+    allow_subprocess: bool = True,
 ) -> SnapshotLiteralResult:
     """Score one prepared line table with a single batched lexical pass.
 
     Callers supply canonical lines once. Matching never opens files or returns
     source text in the result. ``on_match`` receives each hit exactly once in
     canonical path/line order after the chosen backend is fully validated.
+    ``allow_subprocess=False`` forces the in-process matcher with no
+    degradation reason; existing callers keep the ``rg`` default.
     """
 
     table = _snapshot_line_table(lines_by_path)
@@ -399,7 +402,7 @@ def search_snapshot_literals(
     backend = "python"
     degraded: str | None = None
 
-    use_rg = encoded_size <= SNAPSHOT_RG_INPUT_MAX
+    use_rg = allow_subprocess and encoded_size <= SNAPSHOT_RG_INPUT_MAX
     if use_rg:
         payload = _payload(table)
         numbers, reason = _run_rg_literals(literals, payload)

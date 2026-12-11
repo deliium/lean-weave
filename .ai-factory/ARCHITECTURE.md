@@ -169,9 +169,15 @@ model output never enter it. `app.py::create_context_cache` and
 codec and fixed refusal codes. `projection.py` derives file/symbol records and
 reproves them through the existing strict retrieval scan and AST extractor,
 keeping checkout identity, digest evidence and move-stable IDs separate from the
-location that proves them. It has no default CLI, workflow, retrieval, prompt,
-client or storage hook; serialized `verified` is only a claim until explicit
-synchronous reproof. See `docs/knowledge-records.md`.
+location that proves them; `_checked_projection` is the shared checked-scan
+envelope. `extraction.py` is a separate transient metadata projection over one
+such scan: file anchors, public signatures, literal `__all__` exports, direct
+import headers, named `raise` spellings, fixed `pyproject.toml` keys, bounded
+static candidates and AST/symtable-checked test associations. It reuses the V2
+scoped graph and dependency analyzer, never invokes `rg`, executes tests or
+calls a provider, and writes no store. The package has no default CLI, workflow,
+retrieval, prompt, client or storage hook; serialized `verified` is only a claim
+until explicit synchronous reproof. See `docs/knowledge-records.md`.
 
 `context/packer.py`, `packing_source.py`, `packing_tokens.py`,
 `packing_session.py`, and `packing_gateway.py` add the opt-in V2 composition
