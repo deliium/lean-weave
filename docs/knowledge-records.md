@@ -2,8 +2,9 @@
 
 `lean_weave.knowledge` is a small, opt-in Python-only interchange surface for
 verified source declarations. It derives disposable records from the existing
-strict retrieval scan and AST extractor. It is **not** a second source of truth,
-a persistent store, a retrieval ranker, a prompt path, or a workflow authority.
+strict retrieval scan and AST extractor, and it contains one explicit, opt-in
+local observation store. It is **not** a second source of truth, a default
+persistence layer, a retrieval ranker, a prompt path, or a workflow authority.
 
 ## Authority and limits
 
@@ -250,9 +251,113 @@ bytes and dependency/anchor outcomes are unchanged.
   the typed proof-keyed API, but integration is **NO-GO** for this plan: there is
   no production consumer to justify invalidation, retention and fresh reproof.
 - No vector database, no schema migration, no writes to a production store.
+- **V5-03 explicit observation store:** a separate opt-in SQLite namespace exists
+  for one trusted local caller. It is checkout-bound, owner-scoped and not used by
+  any default workflow path. Its recorded local disposition is **NO-GO for
+  rollout** because the absolute Phase 4 timing ceilings were missed; see the
+  dedicated section below.
 - A future cache consumer would additionally require a new artifact kind/codec,
   a checkout-local key spanning schema/extractor/policy/evidence, fresh reproof,
   bounded retention, no stored authority, and no peer sharing.
+
+## Explicit observation store (V5-03)
+
+`lean_weave.knowledge.store.KnowledgeStore` is the only runtime consumer of the
+V5-03 private store. It answers one question with live reproof: *did this owner
+record the currently provable observation in an earlier process?* Stored data is
+evidence of prior observation, not a trust decision or source authority.
+
+```python
+from pathlib import Path
+
+from lean_weave.context.repository import Repository
+from lean_weave.knowledge.store import FactSelector, KnowledgeStore
+
+repo = Repository(Path("."), strict_source=True)
+store = KnowledgeStore(
+    repo,
+    cache_base=Path("/home/me/.cache"),  # must exist, be owner-only (0700), outside the checkout
+    owner=b"\x01" * 32,  # 32-byte host ID, stable for this checkout incarnation
+)
+selector = FactSelector(
+    "declared_signature",
+    "src/lean_weave/context/render.py",
+    start_line=25,
+)
+source_paths = (
+    "src/lean_weave/context/render.py",
+    "src/lean_weave/context/models.py",
+)
+result = store.query(selector, source_paths=source_paths, entry_paths=(source_paths[0],))
+if result.state == "missing":
+    result = store.refresh(selector, source_paths=source_paths, entry_paths=(source_paths[0],))
+```
+
+Supported selectors are `file_anchor`, `declared_signature`, `static_import` and
+`static_reference_candidate`. Paths must be exact canonical `src/` or `tests/`
+members of the caller's host-supplied scope. A static-reference candidate is
+always `inferred`; the other supported kinds may be `verified`.
+
+- Construction performs no I/O. `owner` must be 32 bytes supplied by the trusted
+  local host. Rotate it when the checkout is recreated or continuity is
+  uncertain; a path/device/inode key is not a permanent generation identifier.
+- `cache_base` must already exist, be absolute, canonical, caller-owned and
+  owner-only (no group/other bits), and stay outside the checkout. A missing,
+  relative, symlinked or non-private base is refused with `unsafe_storage` or
+  `storage_unavailable`; the store never creates or broadens the base.
+- `query` never writes. `refresh` writes only for a unique live candidate that
+  requires an insert or replacement. `changed=True` means a committed write.
+- Outcomes are `verified`, `inferred`, `stale`, `missing` and `conflict`.
+  `stale`, `missing` and `conflict` never return a retained payload.
+- Storage lives in `${XDG_CACHE_HOME:-~/.cache}/lean-weave/knowledge-store/
+  <checkout-key>/cache.sqlite3`. It is disposable, checkout-bound, private,
+  4 KiB pages, at most 8 MiB and 1,024 current rows, with one compact row per
+  selector slot.
+- `store.prune(keep_latest=N)` deletes only this owner's rows outside its newest
+  `N` rows (`0..1024`) under the same exclusive lease. It never touches another
+  owner, checkout, V2 cache, workflow state or Git data.
+- Storage refusals are fixed: `busy`, `unsafe_storage`, `storage_unavailable`,
+  `incompatible_store`, `corrupt_store`, `capacity`, `publication_uncertain`.
+  A corrupt or unsupported database is never overwritten. An abandoned journal
+  or pending file fails closed; choose a new private base and re-derive facts.
+- External editors do not take the lease. A query always reproves the current
+  source; a row is never accepted on disk evidence alone.
+- The default `wl` CLI, `FeatureService`, orchestrator, retriever, packer,
+  index, context cache and repository map never construct or call the store.
+
+### V5-03 offline disposition
+
+Command (from the repository root; the receipt directory must already exist,
+be caller-owned/private and be outside the checkout):
+
+```bash
+receipt_dir=$(mktemp -d /tmp/opencode/lw-v503.XXXXXX)
+PYTHONDONTWRITEBYTECODE=1 timeout 120s .venv/bin/python \
+  -m benchmarks.knowledge_store --output "$receipt_dir/knowledge-store.json"
+```
+
+The harness binds the local HEAD commit/tree, the pinned fixture blobs, loaded
+first-party source and harness digests, `uv.lock`, runtime versions and caps. It
+records 120 matched timing pairs (cold query, first refresh, warm query and
+update for file-anchor, signature and import selectors), storage size/write
+accounting, a staged-journal sample, and two-process, no-op, prune and lease
+contention controls. It makes no provider calls or package installs.
+
+Recorded host: CPython 3.12.14, Linux x86_64, SQLite 3.53.1, Pydantic 2.14.3,
+HEAD `9bee3ac` (the V5-02 commit). The final candidate-bound pair, regenerated
+after the last runtime edit, passed every correctness control. The measured p95
+for every arm was roughly 265–435 ms across the two runs, dominated by the
+pre-existing V5-02 dependency analysis; the store's incremental cost stayed
+near the matched direct extraction (ratio approximately 1.0), but the plan's
+absolute ceilings (100 ms warm/cold, 150 ms refresh/update) were missed. The
+receipts are retained in the external private receipt directory as
+`knowledge-store.json` and `knowledge-store-rerun.json`.
+
+Disposition: **NO-GO for rollout** on the recorded host/corpus. The opt-in
+runtime remains available for explicit local use under the limits above, but no
+GO claim, product default, workflow hook, provider saving or release
+certification follows from this evidence. This is internal engineering evidence
+only; it is not provider billing or independent evaluation.
 
 ## Offline overhead receipt
 

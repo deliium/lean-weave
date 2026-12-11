@@ -21,6 +21,7 @@ log = get_logger("code_index.identity")
 APP_DIR = "lean-weave"
 CACHE_DIR = "code-index"
 CONTEXT_CACHE_DIR = "context-cache"
+KNOWLEDGE_STORE_DIR = "knowledge-store"
 CONTEXT_DB_NAME = "cache.sqlite3"
 CONTEXT_LOCK_NAME = "cache.lock"
 CONTEXT_PENDING_NAME = "cache.pending.sqlite3"
@@ -287,6 +288,54 @@ def ensure_cache_location(location: CacheLocation) -> None:
     _check_ancestors(base)
     _ensure_private_dir(base / APP_DIR)
     _ensure_private_dir(base / APP_DIR / CONTEXT_CACHE_DIR)
+    _ensure_private_dir(location.checkout_dir)
+    _check_ancestors(location.checkout_dir)
+
+
+def knowledge_store_location(
+    identity: CheckoutIdentity,
+    *,
+    cache_base: Path,
+    source_root: Path,
+) -> CacheLocation:
+    """Resolve the private knowledge-store location without creating anything."""
+
+    if not identity.key or len(identity.key) != 64 or any(
+        char not in "0123456789abcdef" for char in identity.key
+    ):
+        raise CodeIndexError("unsafe_cache")
+    base = _cache_base(cache_base)
+    if not base.is_absolute():
+        raise CodeIndexError("unsafe_cache")
+    try:
+        resolved_base = base.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        raise CodeIndexError("unsafe_cache") from None
+    if str(resolved_base) != str(base) or not resolved_base.is_dir():
+        raise CodeIndexError("unsafe_cache")
+    info = os.lstat(resolved_base)
+    if not _mode_ok(info, owner_only=True):
+        raise CodeIndexError("unsafe_cache")
+    checkout = resolved_base / APP_DIR / KNOWLEDGE_STORE_DIR / identity.key
+    if _is_within(checkout, source_root):
+        raise CodeIndexError("unsafe_cache")
+    _check_ancestors(checkout)
+    return CacheLocation(identity.key, resolved_base, checkout)
+
+
+def ensure_knowledge_store_location(location: CacheLocation) -> None:
+    """Create and validate only the knowledge-store private directory tree."""
+
+    base = location.cache_base
+    try:
+        os.lstat(base)
+    except FileNotFoundError:
+        raise CodeIndexError("storage_unavailable") from None
+    except OSError:
+        raise CodeIndexError("unsafe_cache") from None
+    _check_ancestors(base)
+    _ensure_private_dir(base / APP_DIR)
+    _ensure_private_dir(base / APP_DIR / KNOWLEDGE_STORE_DIR)
     _ensure_private_dir(location.checkout_dir)
     _check_ancestors(location.checkout_dir)
 

@@ -175,9 +175,16 @@ such scan: file anchors, public signatures, literal `__all__` exports, direct
 import headers, named `raise` spellings, fixed `pyproject.toml` keys, bounded
 static candidates and AST/symtable-checked test associations. It reuses the V2
 scoped graph and dependency analyzer, never invokes `rg`, executes tests or
-calls a provider, and writes no store. The package has no default CLI, workflow,
-retrieval, prompt, client or storage hook; serialized `verified` is only a claim
-until explicit synchronous reproof. See `docs/knowledge-records.md`.
+calls a provider, and writes no store. `store.py` and its private
+`_sqlite_store.py` add the separate V5-03 opt-in observation store: a
+checkout-bound, owner-scoped SQLite namespace with a retained lease, exact
+selector shapes, live reproof, `verified`/`inferred`/`stale`/`missing`/`conflict`
+outcomes, bounded capacity and owner-local pruning. Construction is explicit,
+all default paths are tripwired, and the recorded local disposition is NO-GO for
+rollout because the absolute benchmark ceilings were missed. The package has no
+default CLI, workflow, retrieval, prompt, client or storage hook; serialized
+`verified` is only a claim until explicit synchronous reproof. See
+`docs/knowledge-records.md`.
 
 `context/packer.py`, `packing_source.py`, `packing_tokens.py`,
 `packing_session.py`, and `packing_gateway.py` add the opt-in V2 composition

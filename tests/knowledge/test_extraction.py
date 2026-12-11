@@ -959,3 +959,19 @@ def test_extraction_has_no_write_or_cache_effects(
     assert batch.observations
     assert before == after
     assert not cache.exists()
+
+
+def test_private_checked_evidence_matches_public_extraction(tmp_path: Path) -> None:
+    from lean_weave.knowledge.extraction import _checked_evidence
+
+    repo = make_repo(
+        tmp_path,
+        {
+            "src/pkg/mod.py": "def run(value: int) -> int:\n    return value\n",
+            "src/pkg/other.py": "value = 1\n",
+        },
+    )
+    paths = ("src/pkg/mod.py", "src/pkg/other.py")
+    public = extract_evidence(repo, source_paths=paths, entry_paths=("src/pkg/mod.py",))
+    with _checked_evidence(repo, paths, ("src/pkg/mod.py",), None) as private:
+        assert private == public

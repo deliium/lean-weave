@@ -10,6 +10,7 @@ persists a result. Every observation points at a checked source or config span.
 from __future__ import annotations
 
 import ast
+import contextlib
 import dataclasses
 import json
 import symtable
@@ -1370,6 +1371,19 @@ def _extract(
     entries: tuple[str, ...],
     read_filter: Callable[[str], bool] | None,
 ) -> EvidenceBatch:
+    with _checked_evidence(repository, requested, entries, read_filter) as batch:
+        return batch
+
+
+@contextlib.contextmanager
+def _checked_evidence(
+    repository: Repository,
+    requested: tuple[str, ...],
+    entries: tuple[str, ...],
+    read_filter: Callable[[str], bool] | None,
+) -> Iterator[EvidenceBatch]:
+    """Yield one batch and keep its final witnesses live until normal exit."""
+
     wrapped: Callable[[str], bool] | None = None
     if read_filter is not None:
 
@@ -1471,11 +1485,11 @@ def _extract(
         )
         if len(_batch_payload(batch)) > MAX_METADATA_BYTES:
             raise _refuse("record_limit")
+        yield batch
         if wrapped is not None:
             for snapshot in snapshots:
                 if not wrapped(snapshot.path):
                     raise _refuse("scope_unavailable")
-        return batch
 
 
 def extract_evidence(

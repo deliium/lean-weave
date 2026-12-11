@@ -445,6 +445,24 @@ def test_default_and_opt_in_workflows_never_invoke_projection(
     monkeypatch.setattr(
         "lean_weave.knowledge.extraction.extract_evidence", forbidden
     )
+    monkeypatch.setattr(
+        "lean_weave.knowledge.store.KnowledgeStore.__init__", forbidden
+    )
+    monkeypatch.setattr(
+        "lean_weave.knowledge.store.KnowledgeStore.query", forbidden
+    )
+    monkeypatch.setattr(
+        "lean_weave.knowledge.store.KnowledgeStore.refresh", forbidden
+    )
+    monkeypatch.setattr(
+        "lean_weave.knowledge.store.KnowledgeStore.prune", forbidden
+    )
+    monkeypatch.setattr(
+        "lean_weave.knowledge.store.knowledge_store_location", forbidden
+    )
+    monkeypatch.setattr(
+        "lean_weave.knowledge._sqlite_store.acquire_lease", forbidden
+    )
 
     from lean_weave.context.packer import ContextPacker
 
