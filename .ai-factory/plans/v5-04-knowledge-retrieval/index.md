@@ -130,15 +130,17 @@ Planning compared committed HEAD, accepted ADRs, project rules, V3 plan outcomes
 
 ## Tasks
 
+> Tasks 2–4 are checked only to close the ledger after the audited Task 1 NO-GO. They were **not implemented**; each line is explicitly marked skipped/inapplicable.
+
 ### Phase 1: Confirm the gap
 - [x] Task 1: Confirm the gap before runtime edits ([details](phase-01-gap-and-baseline.md#task-1-confirm-the-gap-before-runtime-edits)) — completed as audited NO-GO
 
 ### Phase 2: Build the checked preview
-- [ ] Task 2: Select exact live evidence for the task ([details](phase-02-checked-preview.md#task-2-select-exact-live-evidence-for-the-task)) (depends on 1) — inapplicable: Task 1 NO-GO
-- [ ] Task 3: Budget and expose the local-only candidate ([details](phase-02-checked-preview.md#task-3-budget-and-expose-the-local-only-candidate)) (depends on 2) — inapplicable: Task 1 NO-GO
+- [x] Task 2: Select exact live evidence for the task ([details](phase-02-checked-preview.md#task-2-select-exact-live-evidence-for-the-task)) (depends on 1) — skipped — inapplicable (Task 1 NO-GO); not implemented
+- [x] Task 3: Budget and expose the local-only candidate ([details](phase-02-checked-preview.md#task-3-budget-and-expose-the-local-only-candidate)) (depends on 2) — skipped — inapplicable (Task 1 NO-GO); not implemented
 
 ### Phase 3: Run the paired offline gate
-- [ ] Task 4: Gate the candidate on paired offline evidence ([details](phase-03-paired-offline-gate.md#task-4-gate-the-candidate-on-paired-offline-evidence)) (depends on 2, 3) — inapplicable: Task 1 NO-GO
+- [x] Task 4: Gate the candidate on paired offline evidence ([details](phase-03-paired-offline-gate.md#task-4-gate-the-candidate-on-paired-offline-evidence)) (depends on 2, 3) — skipped — inapplicable (Task 1 NO-GO); not implemented
 
 ## Definition of Done
 
@@ -177,7 +179,7 @@ The test-only probe reused `ContextPacker._assemble` (V2 normalizer, renderer an
 
 ### Disposition
 
-**Audited NO-GO.** Task 1 is complete; Tasks 2–4 are inapplicable by disposition and were not implemented. No runtime module, CLI/config change, prompt hook, store consumption, persistence, provider call, package install, or documentation change was made. The temporary audit test `tests/knowledge/test_task_retrieval_baseline.py` was used for the run and removed afterward, per the Phase 1 rollback rule; this section retains the frozen inputs, witness and measured deltas.
+**Audited NO-GO.** Task 1 is complete; Tasks 2–4 are skipped/inapplicable by disposition and were not implemented. Their checkboxes are closed only to mark the plan ledger; the suffix on each task records the skip. No runtime module, CLI/config change, prompt hook, store consumption, persistence, provider call, package install, or documentation change was made. The temporary audit test `tests/knowledge/test_task_retrieval_baseline.py` was used for the run and removed afterward, per the Phase 1 rollback rule; this section retains the frozen inputs, witness and measured deltas.
 
 ### Verification
 
