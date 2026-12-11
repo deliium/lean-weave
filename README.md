@@ -70,6 +70,7 @@ uv run wl feature --help
 | [V3 readiness](docs/v3-readiness.md) | Cross-client compatibility, matched parity, measurements, and V3 assessment |
 | [V4 execution contracts](docs/v4-execution-contracts.md) | Backend capability audit; OMP/Herdr/worker/ACP dispositions (NO-GO for custom ACP) |
 | [V4 release validation](docs/v4-release-validation.md) | Internal offline/installed gates, scripted baselines, live cost NOT EVALUATED |
+| [Knowledge records](docs/knowledge-records.md) | Opt-in verified AST record contracts, provenance, refusals, overhead, storage NO-GO |
 | [MVP 1 readiness](docs/mvp1-readiness.md) | Offline/live/safety verdicts and evidence links |
 
 ### Agent artifacts

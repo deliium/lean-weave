@@ -164,6 +164,15 @@ persisted behind live proofs; source/admin authority, prompts, task text, and
 model output never enter it. `app.py::create_context_cache` and
 `open_peer_fact_reuse` are lazy seams, and disabled mode performs no cache I/O.
 
+`knowledge/` is the opt-in V5 interchange layer for verified AST declarations.
+`contracts.py` owns the strict versioned record/evidence DTOs, canonical wire
+codec and fixed refusal codes. `projection.py` derives file/symbol records and
+reproves them through the existing strict retrieval scan and AST extractor,
+keeping checkout identity, digest evidence and move-stable IDs separate from the
+location that proves them. It has no default CLI, workflow, retrieval, prompt,
+client or storage hook; serialized `verified` is only a claim until explicit
+synchronous reproof. See `docs/knowledge-records.md`.
+
 `context/packer.py`, `packing_source.py`, `packing_tokens.py`,
 `packing_session.py`, and `packing_gateway.py` add the opt-in V2 composition
 surface. `PackedContextV2` is additive: whole units are materialized from one
