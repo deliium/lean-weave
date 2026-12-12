@@ -59,9 +59,10 @@ nothing dials the network or opens the ledger until a gateway call is made.
 `providers/` holds `DeepSeekProvider` and the deterministic `MockLLMProvider`;
 `metrics/` holds typed usage records, conservative estimation, and the atomic
 JSONL journal. `cli/` is the Typer dispatch/error boundary with offline init,
-config inspection, doctor, help-only feature commands, offline `context`
-preview, and explicit `llm check`. Both `wl` and `lean-weave` use this single app;
-`lean_weave:main` remains the canonical Python entrypoint.
+config inspection, doctor, public feature start/resume/status/result/cancel and
+worktree inspect/cleanup commands over `workflow/session.py::FeatureSession`,
+offline `context` preview, and explicit `llm check`. Both `wl` and `lean-weave`
+use this single app; `lean_weave:main` remains the canonical Python entrypoint.
 
 `context/` is the deterministic, LLM-free retrieval seam. `repository.py`
 performs bounded path inventory and no-follow content admission; `policy.py`
