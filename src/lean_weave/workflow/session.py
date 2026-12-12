@@ -20,6 +20,7 @@ import pathspec
 from lean_weave import app as app_module
 from lean_weave.app import AppContext, create_orchestrator
 from lean_weave.config import AppConfig, load_config
+from lean_weave.context.policy import contains_sensitive_text
 from lean_weave.errors import (
     ConfigError,
     LeanWeaveError,
@@ -145,6 +146,11 @@ class FeatureSession:
             raise ConfigError("invalid_keyed_start")
         exec_mode = ExecutionMode.AUTO if mode == "auto" else ExecutionMode.REVIEW
         loaded = self._load_operator_config(config_path)
+        normalized = description.strip()
+        secret_env_names = ("DEEPSEEK_API_KEY", loaded.config.llm.api_key_env)
+        if contains_sensitive_text(normalized, secret_env_names=secret_env_names):
+            log.warning("[Session.start] outcome=sensitive_request")
+            raise ConfigError("sensitive_request")
         manager = WorktreeManager(
             self._source_cwd,
             state_dir=loaded.config.workflow.state_dir,

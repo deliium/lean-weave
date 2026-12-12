@@ -8,9 +8,11 @@ messages never echo the supplied text or admitted source.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 
 from lean_weave.errors import ContextScanError
+from lean_weave.logging_setup import configured_secret_values
 
 # ---------------------------------------------------------------------------
 # Hard denials. Neither a .gitignore negation nor an explicit selection may
@@ -208,6 +210,24 @@ def contains_secret(text: str) -> bool:
         if not _looks_like_env_name(match.group(1)):
             return True
     return False
+
+
+def contains_sensitive_text(
+    text: str,
+    *,
+    secret_env_names: Sequence[str] = ("DEEPSEEK_API_KEY",),
+) -> bool:
+    """Return True for credential patterns or exact configured secret values.
+
+    Callers supply trusted environment variable names only. Empty environment
+    values are treated as absent, matching the logging redaction boundary.
+    """
+
+    if contains_secret(text):
+        return True
+    if not text:
+        return False
+    return any(value in text for value in configured_secret_values(secret_env_names))
 
 
 def is_hard_denied(path: str, *, state_dir: str = ".lean-weave") -> bool:

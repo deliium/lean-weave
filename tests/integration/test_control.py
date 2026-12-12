@@ -415,27 +415,22 @@ def test_unpresentable_or_credential_like_plan_is_review_unavailable(
     repo = make_repo(tmp_path)
     config = _config(tmp_path)
     secret_plan = plan_response(description="api_key=" + "Abcdefghij0123456789xyz")
-    _feature, _provider, feature_id = _start_review(repo, config, plan=secret_plan)
-    service = _service(repo, config)
-    with pytest.raises(ServiceError) as hidden:
-        service.review_challenge({"feature_id": feature_id})
-    assert hidden.value.code == "review_unavailable"
-
-    token = _gate_token(repo, feature_id)
-    record = FeatureSession(source_cwd=repo)._manager.lookup(feature_id)
+    provider = MockLLMProvider([secret_plan])
+    started = _service(repo, config, provider).start(
+        {"description": "edit a", "mode": "review", "idempotency_key": KEY}
+    ).feature
+    assert (started.status, started.reason) == ("failed", "failed")
+    record = FeatureSession(source_cwd=repo)._manager.lookup(started.feature_id)
     envelope = JsonCheckpointStore(
         Path(record.worktree_root), state_dir=record.state_dir
-    ).load_checkpoint(feature_id)
-    with pytest.raises(ServiceError) as refused:
-        service.decide_review(
-            {
-                "feature_id": feature_id,
-                "decision": "approve",
-                "plan_digest": envelope.control.review_gate.plan_digest,
-                "token": token,
-            }
-        )
-    assert refused.value.code == "review_unavailable"
+    ).load_checkpoint(started.feature_id)
+    assert envelope.control.review_gate is None
+    assert envelope.state.plan is None
+    assert len(provider.requests) == 1
+    service = _service(repo, config)
+    with pytest.raises(ServiceError) as hidden:
+        service.review_challenge({"feature_id": started.feature_id})
+    assert hidden.value.code == "review_unavailable"
 
     oversized = plan_response(description="x" * 8_193)
     other_repo = make_repo(tmp_path, name="oversized")

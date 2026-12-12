@@ -465,6 +465,19 @@ see [Local MCP adapter](mcp.md). Architecture spikes under `spikes/` stay
 optional validation tools, not the product runner. See
 [MVP 1 readiness](mvp1-readiness.md).
 
+New feature requests and generated plans are admitted before durable state is
+published. A detected high-confidence credential or an exact nonempty configured
+secret-environment value is refused: `wl feature` exits with
+`sensitive_request` before allocating a route or worktree, and a generated plan
+containing a credential ends as `failed` / `invalid_plan` with the settled PLAN
+usage retained but no plan or review gate stored. Resuming a checkpoint whose
+stored request or plan is recognized as contaminated refuses with
+`sensitive_checkpoint` (the integration service maps it to
+`configuration_rejected`); terminal inspection and cancellation remain
+available, and existing legacy bytes are not scrubbed or deleted. This is a
+high-confidence admission filter, not a universal secret detector or a full
+at-rest guarantee.
+
 ## See Also
 
 - [Getting Started](getting-started.md) — installation and offline test environments

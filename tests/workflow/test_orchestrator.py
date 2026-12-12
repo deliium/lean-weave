@@ -7,6 +7,7 @@ import lean_weave.workflow.lifecycle as lifecycle
 from lean_weave.config.models import AppConfig, ToolsConfig, WorkflowConfig
 from lean_weave.errors import (
     BudgetExceededError,
+    ConfigError,
     DependencyUnavailable,
     InvalidTransition,
     PlanValidationError,
@@ -231,6 +232,135 @@ def test_simple_path_bypasses_planning_and_invalid_input_fails_before_state(tmp_
         orchestrator.run_simple("bad", "edit a", bad)
     assert not store.exists("bad")
     assert len(provider.requests) == 1
+
+
+def test_run_feature_refuses_sensitive_request_before_checkpoint(tmp_path):
+    provider = MockLLMProvider([])
+    runner = ScriptedRunner([])
+    orchestrator, store, _approval = _orchestrator(tmp_path, provider, runner)
+    canary = "sk-" + "A" * 24
+    with pytest.raises(ConfigError, match="sensitive_request"):
+        orchestrator.run_feature("secret-request", f"fix the bug {canary}")
+    assert provider.requests == []
+    assert not store.exists("secret-request")
+
+
+def test_run_simple_refuses_sensitive_plan_before_checkpoint(tmp_path):
+    provider = MockLLMProvider([_final()])
+    runner = ScriptedRunner([VerificationResult(status=VerificationStatus.PASS)])
+    orchestrator, store, _approval = _orchestrator(tmp_path, provider, runner)
+    canary = "sk-" + "B" * 24
+    spec = SingleTaskSpec(
+        id="1",
+        title="edit",
+        file="src/a.py",
+        check_ids=["parse"],
+        goal=canary,
+    )
+    with pytest.raises(PlanValidationError, match="sensitive_plan"):
+        orchestrator.run_simple("secret-plan", "edit a", spec)
+    assert provider.requests == []
+    assert not store.exists("secret-plan")
+
+
+def test_plan_stage_refusal_keeps_spend_and_publishes_no_gate(tmp_path):
+    canary = "sk-" + "C" * 24
+    response = _plan_response()
+    response["structured"]["goal"] = canary
+    provider = MockLLMProvider([response])
+    runner = ScriptedRunner([])
+    orchestrator, store, _approval = _orchestrator(tmp_path, provider, runner)
+    state = orchestrator.run_feature("secret-generated-plan", "edit a")
+    assert state.stage is Stage.FAILED
+    assert state.plan is None
+    envelope = store.load_checkpoint("secret-generated-plan")
+    assert envelope.control.review_gate is None
+    assert envelope.state.metrics.llm_calls == 1
+    assert orchestrator.result("secret-generated-plan").reason == "invalid_plan"
+    assert len(provider.requests) == 1
+    checkpoint = tmp_path / ".lean-weave" / "workflow" / "secret-generated-plan.json"
+    assert canary not in checkpoint.read_text(encoding="utf-8")
+
+
+def test_resume_refuses_contaminated_checkpoint_without_writing(tmp_path):
+    canary = "sk-" + "D" * 24
+    plan = FeaturePlan(
+        goal="edit a",
+        tasks=[ImplementationTask(id="1", title="edit", files=["src/a.py"])],
+    )
+    provider = MockLLMProvider([])
+    runner = ScriptedRunner([])
+    orchestrator, store, approval = _orchestrator(tmp_path, provider, runner)
+    for feature_id, request, state_plan in (
+        ("contaminated-request", canary, plan),
+        ("contaminated-plan", "edit a", plan.model_copy(update={"goal": canary})),
+    ):
+        _seed(
+            store,
+            approval,
+            FeatureState(
+                feature_id=feature_id,
+                stage=Stage.IMPLEMENT,
+                request=request,
+                plan=state_plan,
+            ),
+        )
+        checkpoint = tmp_path / ".lean-weave" / "workflow" / f"{feature_id}.json"
+        before = checkpoint.read_bytes()
+        with pytest.raises(ConfigError, match="sensitive_checkpoint"):
+            orchestrator.resume(feature_id)
+        assert provider.requests == []
+        assert runner.run_calls == 0
+        assert checkpoint.read_bytes() == before
+
+
+def test_terminal_checkpoint_with_sensitive_history_remains_readable(tmp_path):
+    canary = "sk-" + "E" * 24
+    provider = MockLLMProvider([])
+    runner = ScriptedRunner([])
+    orchestrator, store, approval = _orchestrator(tmp_path, provider, runner)
+    _seed(
+        store,
+        approval,
+        FeatureState(feature_id="terminal", stage=Stage.DONE, request=canary),
+    )
+    state = orchestrator.resume("terminal")
+    assert state.stage is Stage.DONE
+    assert provider.requests == []
+    assert store.load_checkpoint("terminal").state.request == canary
+
+
+def test_configured_secret_environment_value_is_refused_and_name_is_usable(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("LEAN_WEAVE_CANARY_ENV", "exact-plain-canary-value")
+    store = JsonCheckpointStore(tmp_path)
+    approval = _approval(tmp_path)
+    tools = WorkflowTools(approval, task_files=[], checks_ready=True)
+    orchestrator = MinimalWorkflowOrchestrator(
+        config=WorkflowConfig(max_retries=2),
+        llm_provider=MockLLMProvider([_final()]),
+        context_provider=FakeContext(),
+        state_store=store,
+        verification_runner=ScriptedRunner(
+            [VerificationResult(status=VerificationStatus.PASS)]
+        ),
+        tools=tools,
+        plan_policy=_policy(),
+        secret_env_names=("LEAN_WEAVE_CANARY_ENV",),
+    )
+    with pytest.raises(ConfigError, match="sensitive_request"):
+        orchestrator.run_feature("env-secret", "use exact-plain-canary-value")
+    assert not store.exists("env-secret")
+
+    spec = SingleTaskSpec(
+        id="1",
+        title="edit",
+        file="src/a.py",
+        check_ids=["parse"],
+    )
+    state = orchestrator.run_simple("env-name", "use LEAN_WEAVE_CANARY_ENV", spec)
+    assert state.stage is Stage.DONE
 
 
 def test_retry_repairs_only_the_attributed_task(tmp_path):

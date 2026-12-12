@@ -641,6 +641,12 @@ def create_orchestrator(
         state_path = (root / context.config.workflow.state_dir).resolve()
         accounting = JsonlMetricsCollector(state_path)
     extra = dict(orchestrator_kwargs or {})
+    extra.setdefault(
+        "secret_env_names",
+        tuple(
+            dict.fromkeys(("DEEPSEEK_API_KEY", context.config.llm.api_key_env))
+        ),
+    )
     workflow_mode = context.config.context.workflow_mode
     if (
         workflow_mode in {"v2", "v2-with-v1-fallback"}

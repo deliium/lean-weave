@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from lean_weave.config.models import WorkflowConfig
+from lean_weave.context.policy import contains_sensitive_text
 from lean_weave.contracts import (
     ContextProvider,
     LLMProvider,
@@ -23,6 +24,7 @@ from lean_weave.contracts import (
 )
 from lean_weave.errors import (
     BudgetExceededError,
+    ConfigError,
     ContextPreparationError,
     DependencyUnavailable,
     InvalidTransition,
@@ -72,6 +74,7 @@ from lean_weave.workflow.stages import (
 from lean_weave.workflow.state import (
     MAX_OBSERVED_ATTEMPTS,
     MAX_OBSERVED_CONTEXTS,
+    MAX_STATE_BYTES,
     ContextObservation,
     ControlRecord,
     EffectKind,
@@ -87,6 +90,35 @@ log = get_logger("workflow.orchestrator")
 
 MAX_DRIVE_STEPS = 64
 MAX_REASON_CHARS = 64
+MAX_PLAN_INSPECTION_NODES = 8192
+
+
+def _structure_contains_sensitive_text(
+    value: Any,
+    secret_env_names: Sequence[str],
+) -> bool:
+    """Inspect keys and leaves of a normalized plan iteratively, fail closed."""
+
+    stack: list[Any] = [value]
+    nodes = 0
+    characters = 0
+    while stack:
+        item = stack.pop()
+        nodes += 1
+        if nodes > MAX_PLAN_INSPECTION_NODES:
+            return True
+        if isinstance(item, str):
+            characters += len(item)
+            if characters > MAX_STATE_BYTES:
+                return True
+            if contains_sensitive_text(item, secret_env_names=secret_env_names):
+                return True
+        elif isinstance(item, Mapping):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+    return False
 
 
 class _CancelProbeError(RuntimeError):
@@ -133,6 +165,7 @@ class MinimalWorkflowOrchestrator:
         binding_extra: BindingFn | None = None,
         cancel_check: Callable[[], bool] | None = None,
         authority_digest: str | None = None,
+        secret_env_names: Sequence[str] = ("DEEPSEEK_API_KEY",),
         context_lifecycle: Any | None = None,
     ) -> None:
         if not checkpoint_capability(state_store):
@@ -156,6 +189,7 @@ class MinimalWorkflowOrchestrator:
         self._binding_extra = binding_extra
         self._cancel_check = cancel_check
         self._authority_digest = authority_digest
+        self._secret_env_names = tuple(secret_env_names)
         self._context_lifecycle = context_lifecycle
         self._state: FeatureState | None = None
         self._control: ControlRecord | None = None
@@ -168,6 +202,12 @@ class MinimalWorkflowOrchestrator:
     def run_feature(self, feature_id: str, request: str) -> FeatureState:
         self._require_policy()
         feature_id = normalize_feature_id(feature_id)
+        if contains_sensitive_text(request, secret_env_names=self._secret_env_names):
+            log.warning(
+                "[Orchestrator.run] feature=%s outcome=sensitive_request",
+                feature_id,
+            )
+            raise ConfigError("sensitive_request")
         state = FeatureState(
             feature_id=feature_id,
             stage=Stage.PLAN,
@@ -199,8 +239,20 @@ class MinimalWorkflowOrchestrator:
         task_spec: SingleTaskSpec | Mapping[str, Any],
     ) -> FeatureState:
         policy = self._require_policy()
-        plan = normalize_single_task_spec(request, task_spec, policy)
         feature_id = normalize_feature_id(feature_id)
+        if contains_sensitive_text(request, secret_env_names=self._secret_env_names):
+            log.warning(
+                "[Orchestrator.run] feature=%s outcome=sensitive_request",
+                feature_id,
+            )
+            raise ConfigError("sensitive_request")
+        plan = normalize_single_task_spec(request, task_spec, policy)
+        if self._plan_is_sensitive(plan):
+            log.warning(
+                "[Orchestrator.run] feature=%s outcome=sensitive_plan",
+                feature_id,
+            )
+            raise PlanValidationError("sensitive_plan")
         state = FeatureState(
             feature_id=feature_id,
             stage=Stage.IMPLEMENT,
@@ -243,6 +295,16 @@ class MinimalWorkflowOrchestrator:
                 self._state.stage.value,
             )
             return self._state
+        if contains_sensitive_text(
+            self._state.request, secret_env_names=self._secret_env_names
+        ) or (
+            self._state.plan is not None and self._plan_is_sensitive(self._state.plan)
+        ):
+            log.warning(
+                "[Orchestrator.resume] feature=%s outcome=sensitive_checkpoint",
+                feature_id,
+            )
+            raise ConfigError("sensitive_checkpoint")
         if self._control.open_attempt is not None:
             log.warning(
                 "[Orchestrator.resume] feature=%s outcome=interrupted_attempt ordinal=%s",
@@ -316,6 +378,11 @@ class MinimalWorkflowOrchestrator:
     def result(self, feature_id: str) -> WorkflowResult:
         envelope = self._store.load_checkpoint(normalize_feature_id(feature_id))  # type: ignore[attr-defined]
         return project_result(envelope.state, envelope.control)
+
+    def _plan_is_sensitive(self, plan: Any) -> bool:
+        return _structure_contains_sensitive_text(
+            plan.model_dump(mode="python"), self._secret_env_names
+        )
 
     # ------------------------------------------------------------------
     # Driver
@@ -494,6 +561,15 @@ class MinimalWorkflowOrchestrator:
             "structured": outcome.structured,
         }
         plan = parse_plan_response(response, policy)
+        if self._plan_is_sensitive(plan):
+            log.warning(
+                "[Workflow.plan] feature=%s outcome=sensitive_plan",
+                state.feature_id,
+            )
+            if prepared is not None and adapter is not None:
+                adapter.finish_stage("invalid_plan")
+            self._close_attempt("invalid_plan")
+            raise PlanValidationError("sensitive_plan")
         baseline_after = self._capture_baseline()
         if baseline_after != baseline_before:
             log.warning("[Orchestrator.plan] outcome=baseline_drift")
