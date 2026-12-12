@@ -30,6 +30,20 @@ DispatchEvidence = Literal["no_send", "observed", "unknown"]
 ATTEMPT_STATUSES = frozenset(
     {"settled", "failed", "unresolved", "cancelled", "open", "unknown"}
 )
+# Journal terminal statuses (metrics/jsonl.py::_TERMINAL_STATUSES) are a different
+# vocabulary from the bounded projection. Map them explicitly so real attempts are
+# not silently reported as "unknown".
+_JOURNAL_ATTEMPT_STATUS = {
+    "success": "settled",
+    "error": "failed",
+    "invalid": "failed",
+    "budget": "failed",
+    "unresolved": "unresolved",
+    "cancelled": "cancelled",
+    "open": "open",
+    "settled": "settled",
+    "failed": "failed",
+}
 
 
 @dataclass
@@ -557,7 +571,7 @@ def project_attempt_evidence(
     attempts: list[dict[str, Any]] = []
     unresolved = 0
     for item in snapshot.attempts:
-        status = _enum(item.status, ATTEMPT_STATUSES, "unknown")
+        status = _attempt_status(item.status)
         if status == "unresolved":
             unresolved += 1
         attempts.append(
@@ -670,9 +684,18 @@ def project_attempt_evidence(
     }
 
 
-def _enum(value: str, allowed: frozenset[str], fallback: str) -> str:
+def _attempt_status(value: str | None) -> str:
     text = str(value or "")
-    return text if text in allowed else fallback
+    projected = _JOURNAL_ATTEMPT_STATUS.get(text)
+    if projected is None:
+        if text and text != "unknown":
+            log.debug("[FIX] unmapped_attempt_status raw=%s", _bounded(text, 32))
+        return "unknown"
+    if projected != text:
+        log.debug(
+            "[FIX] mapped_attempt_status raw=%s projected=%s", text, projected
+        )
+    return projected
 
 
 def _bounded(value: str | None, limit: int) -> str | None:

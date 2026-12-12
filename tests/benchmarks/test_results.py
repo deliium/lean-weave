@@ -192,4 +192,26 @@ def test_attempt_evidence_dispatch_states_and_bounded_context(tmp_path):
     assert completed["dispatch"] == "observed"
     assert completed["logical_calls"] == 1
     assert completed["attempts"][0]["total_tokens"] == 15
+    assert completed["attempts"][0]["status"] == "settled"
     assert "messages" not in json.dumps(completed)
+
+    failed_reservation = _reserve(collector, feature="f4")
+    collector.finalize_attempt(failed_reservation, status="error", usage=_usage())
+    failed = project_attempt_evidence(
+        snapshot=collector.reporting_snapshot("f4"), transport_sends=1
+    )
+    assert failed["attempts"][0]["status"] == "failed"
+
+    invalid_reservation = _reserve(collector, feature="f5")
+    collector.finalize_attempt(invalid_reservation, status="invalid", usage=_usage())
+    invalid = project_attempt_evidence(
+        snapshot=collector.reporting_snapshot("f5"), transport_sends=1
+    )
+    assert invalid["attempts"][0]["status"] == "failed"
+
+    budget_reservation = _reserve(collector, feature="f6")
+    collector.finalize_attempt(budget_reservation, status="budget", usage=_usage())
+    budget = project_attempt_evidence(
+        snapshot=collector.reporting_snapshot("f6"), transport_sends=1
+    )
+    assert budget["attempts"][0]["status"] == "failed"
