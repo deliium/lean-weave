@@ -85,10 +85,35 @@ class ProofGroup:
 
 
 @dataclass(frozen=True)
+class ReferenceDisposition:
+    """One exact per-use resolver result, retained before charging/deduplication.
+
+    This is proof metadata for strict package compilation only.  It never
+    changes default discovery, counting, or prompt material.
+    """
+
+    origin_path: str
+    origin_digest: str
+    reference_line: int
+    reference_column: int
+    relationship: str
+    reason: str
+    target_path: str | None = None
+    target_start_line: int | None = None
+    target_end_line: int | None = None
+    target_digest: str | None = None
+    import_path: str | None = None
+    import_start_line: int | None = None
+    import_end_line: int | None = None
+    import_digest: str | None = None
+
+
+@dataclass(frozen=True)
 class DiscoveryResult:
     groups: tuple[ProofGroup, ...]
     issues: tuple[DependencyIssue, ...]
     blocked_frontier: tuple[DependencyIssue, ...]
+    dispositions: tuple[ReferenceDisposition, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -145,9 +170,12 @@ class DependencyAnalyzer:
         self,
         catalog: PackingCatalog,
         graph: DependencyGraph | None,
+        *,
+        strict_bindings: bool = False,
     ) -> None:
         self.catalog = catalog
         self.graph = graph
+        self.strict_bindings = strict_bindings
         # Keyed only by admitted (path, digest); cleared when the analyzer dies.
         self._projections: dict[tuple[str, str], _FileProjection] = {}
         self._nodes_by_path: dict[str, ModuleNode] = {}
@@ -181,6 +209,8 @@ class DependencyAnalyzer:
         *,
         covered: Iterable[tuple[str, str, int, int]] | None = None,
         max_depth: int = 1,
+        retain_dispositions: bool = False,
+        strict_parameters: bool = False,
     ) -> DiscoveryResult:
         if max_depth < 0:
             raise ValueError("max_depth must be >= 0")
@@ -195,6 +225,7 @@ class DependencyAnalyzer:
         groups: list[ProofGroup] = []
         issues: list[DependencyIssue] = []
         blocked: list[DependencyIssue] = []
+        dispositions: list[ReferenceDisposition] = []
         seen_links: set[tuple[str, str, str, str, int, int, str]] = set()
         reference_budget = MAX_REFERENCES_TOTAL
         scanned_refs = 0
@@ -220,7 +251,10 @@ class DependencyAnalyzer:
                 issues.append(DependencyIssue(origin=origin, reason=ISSUE_SCAN_INCOMPLETE))
 
             found, local_issues, spent = self._references_in_block(
-                projection, origin, reference_budget
+                projection,
+                origin,
+                reference_budget,
+                strict_parameters=strict_parameters,
             )
             reference_budget -= spent
             scanned_refs += spent
@@ -244,6 +278,27 @@ class DependencyAnalyzer:
                 ),
             )
             for line, col, target, relationship, reason, import_ref in ordered:
+                if retain_dispositions:
+                    dispositions.append(
+                        ReferenceDisposition(
+                            origin_path=origin.path,
+                            origin_digest=origin.digest,
+                            reference_line=line,
+                            reference_column=col,
+                            relationship=relationship,
+                            reason=reason,
+                            target_path=None if target is None else target.path,
+                            target_start_line=None if target is None else target.start_line,
+                            target_end_line=None if target is None else target.end_line,
+                            target_digest=None if target is None else target.digest,
+                            import_path=None if import_ref is None else import_ref.path,
+                            import_start_line=None
+                            if import_ref is None
+                            else import_ref.start_line,
+                            import_end_line=None if import_ref is None else import_ref.end_line,
+                            import_digest=None if import_ref is None else import_ref.digest,
+                        )
+                    )
                 links: list[DependencyLink] = []
                 if import_ref is not None:
                     import_key = _covered_key(import_ref)
@@ -347,6 +402,7 @@ class DependencyAnalyzer:
             groups=tuple(groups),
             issues=tuple(issues),
             blocked_frontier=tuple(blocked),
+            dispositions=tuple(dispositions),
         )
 
     def _projection(self, path: str, digest: str) -> _FileProjection:
@@ -405,7 +461,9 @@ class DependencyAnalyzer:
             )
             self._projections[key] = projection
             return projection
-        bindings, imports = self._top_level_bindings(tree, path)
+        bindings, imports = self._top_level_bindings(
+            tree, path, strict_bindings=self.strict_bindings
+        )
         projection = _FileProjection(
             path=path,
             digest=digest,
@@ -420,7 +478,11 @@ class DependencyAnalyzer:
         return projection
 
     def _top_level_bindings(
-        self, tree: ast.AST, path: str
+        self,
+        tree: ast.AST,
+        path: str,
+        *,
+        strict_bindings: bool = False,
     ) -> tuple[dict[str, _Binding], tuple[ast.stmt, ...]]:
         bindings: dict[str, _Binding] = {}
         imports: list[ast.stmt] = []
@@ -506,6 +568,27 @@ class DependencyAnalyzer:
                     name_ordinal += 1
                 stmt_ordinal += 1
                 continue
+            if strict_bindings and isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                end = getattr(stmt, "end_lineno", None) or stmt.lineno
+                for name in self._assignment_names(stmt):
+                    if name in bindings:
+                        bindings[name] = _Binding(
+                            kind="uncertain",
+                            name=name,
+                            lineno=stmt.lineno,
+                            col=stmt.col_offset,
+                            uncertain_reason=ISSUE_UNCERTAIN_AMBIGUOUS,
+                        )
+                    else:
+                        bindings[name] = _Binding(
+                            kind="definition",
+                            name=name,
+                            lineno=stmt.lineno,
+                            col=stmt.col_offset,
+                            start_line=stmt.lineno,
+                            end_line=end,
+                        )
+                continue
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 name = stmt.name
                 start = stmt.lineno
@@ -564,6 +647,8 @@ class DependencyAnalyzer:
         projection: _FileProjection,
         origin: DependencyRef,
         budget: int,
+        *,
+        strict_parameters: bool = False,
     ) -> tuple[
         list[tuple[int, int, DependencyRef | None, str, str, DependencyRef | None]],
         list[DependencyIssue],
@@ -596,7 +681,12 @@ class DependencyAnalyzer:
                     break
                 spent += 1
                 resolved = self._resolve_name(
-                    projection, origin, node.id, lineno, node.col_offset
+                    projection,
+                    origin,
+                    node.id,
+                    lineno,
+                    node.col_offset,
+                    strict_parameters=strict_parameters,
                 )
                 if resolved is not None:
                     found.append(resolved)
@@ -629,8 +719,12 @@ class DependencyAnalyzer:
         name: str,
         lineno: int,
         col: int,
+        *,
+        strict_parameters: bool = False,
     ) -> tuple[int, int, DependencyRef | None, str, str, DependencyRef | None] | None:
-        shadow = self._shadow_reason(projection, origin, name, lineno)
+        shadow = self._shadow_reason(
+            projection, origin, name, lineno, strict_parameters=strict_parameters
+        )
         if shadow is not None:
             return (lineno, col, None, "issue", shadow, None)
 
@@ -763,15 +857,62 @@ class DependencyAnalyzer:
             end_line=unit.end_line,
         )
 
+    def _strict_path_target(
+        self, binding: _Binding
+    ) -> DependencyRef | None:
+        """Strict-mode fallback for a unique admitted module path.
+
+        The scoped graph can mark an import ``not_indexed`` when a fixture or
+        checkout has no package marker.  Only strict package compilation uses
+        this exact-path fallback, and only when one admitted file matches.
+        """
+
+        if not self.strict_bindings or binding.level:
+            return None
+        module = binding.module
+        if not module:
+            return None
+        base = module.replace(".", "/")
+        candidates = []
+        for path in (f"{base}.py", f"{base}/__init__.py"):
+            snapshot = self.catalog.lookup_snapshot(path)
+            if snapshot is None or path not in self.catalog.snapshots:
+                continue
+            candidates.append((path, snapshot))
+        if len(candidates) != 1:
+            return None
+        path, snapshot = candidates[0]
+        target_proj = self._projection(path, snapshot.digest)
+        if target_proj.status != "ok":
+            return None
+        symbol_name = binding.imported_name or binding.name
+        matches = [
+            item
+            for item in target_proj.bindings.values()
+            if item.kind == "definition" and item.name == symbol_name
+        ]
+        if len(matches) != 1:
+            return None
+        match = matches[0]
+        assert match.start_line is not None and match.end_line is not None
+        return DependencyRef(
+            path=path,
+            digest=snapshot.digest,
+            start_line=match.start_line,
+            end_line=match.end_line,
+        )
+
     def _resolve_import_target(
         self, projection: _FileProjection, binding: _Binding
     ) -> tuple[DependencyRef | None, str | None]:
         if self.graph is None:
-            return None, None
+            return self._strict_path_target(binding), None
         relation = self._match_relation(projection, binding)
         if relation is None:
-            return None, None
+            return self._strict_path_target(binding), None
         if relation.status != "resolved" or relation.target_id is None:
+            if relation.status == "unresolved" and relation.reason == "not_indexed":
+                return self._strict_path_target(binding), None
             return None, None
         target_node = self._nodes_by_id.get(relation.target_id)
         if target_node is None:
@@ -891,6 +1032,8 @@ class DependencyAnalyzer:
         origin: DependencyRef,
         name: str,
         lineno: int,
+        *,
+        strict_parameters: bool = False,
     ) -> str | None:
         if projection.tree is None:
             return None
@@ -908,6 +1051,9 @@ class DependencyAnalyzer:
                 # Parameters
                 for arg in self._iter_args(node):
                     if arg == name and node_line <= lineno <= (node_end or node_line):
+                        if strict_parameters and projection.bindings.get(name) is None:
+                            # A bare parameter with no outer binding is not a shadow.
+                            continue
                         if origin.start_line <= node_line and origin.end_line >= (node_end or node_line):
                             if node_line > origin.start_line or lineno > node_line:
                                 return ISSUE_UNCERTAIN_SHADOW

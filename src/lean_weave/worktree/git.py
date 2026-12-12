@@ -239,6 +239,51 @@ def remove_worktree(identity: GitIdentity, path: Path) -> None:
     log.debug("[Worktree.git] op=remove_worktree count=1")
 
 
+def read_checkout_head(root: Path) -> str | None:
+    """Return a validated HEAD for a real checkout or linked worktree.
+
+    ``None`` means the resolved root has no checkout marker and is only usable
+    by callers that explicitly requested no-Git mode.  Any command, truncation
+    or root-identity failure raises instead of guessing.
+    """
+
+    resolved = _resolve_existing(Path(root))
+    if not (resolved / ".git").exists():
+        log.debug("[Worktree.git] op=read_checkout_head marker=absent")
+        return None
+    git = resolve_git_executable()
+    top = _git(git, resolved, ["rev-parse", "--show-toplevel"], timeout_s=GIT_TIMEOUT_S)
+    _refuse_if_truncated(top, "head")
+    if top.status != "exited" or top.exit_code != 0:
+        log.warning("[Worktree.git] refuse=head_toplevel")
+        raise GitOperationError("head_unavailable")
+    try:
+        toplevel = Path(top.stdout.decode("utf-8").strip()).resolve(strict=True)
+    except (OSError, RuntimeError, UnicodeError, ValueError) as exc:
+        log.warning("[Worktree.git] refuse=head_toplevel")
+        raise GitOperationError("head_unavailable") from exc
+    if toplevel != resolved:
+        log.warning("[Worktree.git] refuse=head_root_mismatch")
+        raise GitOperationError("root_mismatch")
+    capture = _git(
+        git, resolved, ["rev-parse", "--verify", "HEAD"], timeout_s=GIT_TIMEOUT_S
+    )
+    _refuse_if_truncated(capture, "head")
+    if capture.status != "exited" or capture.exit_code != 0:
+        log.warning("[Worktree.git] refuse=head_unavailable")
+        raise GitOperationError("head_unavailable")
+    try:
+        head = capture.stdout.decode("utf-8").strip()
+    except UnicodeError as exc:
+        log.warning("[Worktree.git] refuse=head_unavailable")
+        raise GitOperationError("head_unavailable") from exc
+    if not _SHA.fullmatch(head):
+        log.warning("[Worktree.git] refuse=head_invalid")
+        raise GitOperationError("head_invalid")
+    log.debug("[Worktree.git] op=read_checkout_head present=true")
+    return head
+
+
 def read_status(
     identity: GitIdentity,
     *,

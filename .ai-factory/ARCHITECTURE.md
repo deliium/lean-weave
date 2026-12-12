@@ -195,6 +195,14 @@ than source bodies. The DeepSeek adapter attaches a local wire guard validated
 before gateway booking or transport. `app.py::create_context_packer` is lazy; no
 index maintenance, stage prompt change, or orchestrator dependency is added.
 
+`context/stage_package.py` is an explicit, **unwired** local prototype for
+revision-bound stage packages. It composes the existing V2 packing, dependency
+proof, strict scan and wire normalization into one canonical manifest and
+reproof handle for six caller-supplied profiles. It has no default CLI, workflow,
+retrieval, prompt, provider, state or client hook; native retention was audited
+NO-GO and the native wiring was withdrawn. Do not treat it as a product entry
+point without a separately approved activation plan.
+
 `context/dependency_coverage.py` is the opt-in L1/L2 packing policy for verified
 use-site closure. `DependencyAnalyzer` builds a scan-local AST projection over
 already-admitted snapshots plus a scoped import graph from `repository_map/`; it

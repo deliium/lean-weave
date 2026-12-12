@@ -20,8 +20,12 @@ from lean_weave.context.dependency_coverage import (
     ANALYZER_CONTRACT_VERSION,
     ISSUE_ANALYSIS_LIMIT,
     RELATION_IMPORT_DECL,
+    RELATION_IMPORTED_DEF,
+    RELATION_QUALIFIED_MODULE,
+    RELATION_SAME_FILE,
     DependencyAnalyzer,
     DependencyRef,
+    ReferenceDisposition,
 )
 from lean_weave.context.models import iter_lines
 from lean_weave.context.policy import is_python
@@ -41,6 +45,7 @@ from lean_weave.context.packing_models import (
     PackResult,
     PackStatus,
     PackedContextV2,
+    RequiredEdge,
     PackedFragment,
     PackedMapRow,
     REASON_CUMULATIVE_BUDGET,
@@ -148,6 +153,8 @@ class Composition:
     output_tokens: int = 0
     lookup_paths: frozenset[str] | None = None
     read_filter: Any = None
+    scope_witness: tuple[tuple[str, str], ...] = ()
+    absent_paths: tuple[str, ...] = ()
 
 
 class ContextPacker:
@@ -201,6 +208,9 @@ class ContextPacker:
         read_filter=None,
         graph: DependencyGraph | None = None,
         output_cap: int | None = None,
+        required_only: bool = False,
+        required_edges: Sequence[RequiredEdge] = (),
+        include_scope_witness: bool = False,
     ) -> tuple[PackResult, Composition | None]:
         """Compose without widening a workflow's frozen read/emit scope."""
 
@@ -210,6 +220,9 @@ class ContextPacker:
             read_filter=read_filter,
             graph=graph,
             output_cap=output_cap,
+            required_only=required_only,
+            required_edges=required_edges,
+            include_scope_witness=include_scope_witness,
         )
 
     def open_scoped(
@@ -220,6 +233,9 @@ class ContextPacker:
         read_filter=None,
         graph: DependencyGraph | None = None,
         output_cap: int | None = None,
+        required_only: bool = False,
+        required_edges: Sequence[RequiredEdge] = (),
+        include_scope_witness: bool = False,
     ) -> tuple[PackResult, Composition | None, PackingSession | None]:
         result, outcome = self._compose(
             request,
@@ -227,6 +243,9 @@ class ContextPacker:
             read_filter=read_filter,
             graph=graph,
             output_cap=output_cap,
+            required_only=required_only,
+            required_edges=required_edges,
+            include_scope_witness=include_scope_witness,
         )
         if result.status != "ready" or outcome is None:
             return result, outcome, None
@@ -357,6 +376,9 @@ class ContextPacker:
         read_filter=None,
         graph: DependencyGraph | None = None,
         output_cap: int | None = None,
+        required_only: bool = False,
+        required_edges: Sequence[RequiredEdge] = (),
+        include_scope_witness: bool = False,
     ) -> tuple[PackResult, Composition | None]:
         if not isinstance(request, PackRequest):
             raise InvalidContextRequest("A packed context request is required")
@@ -421,6 +443,10 @@ class ContextPacker:
                         counter_state,
                         batch,
                         effective_output,
+                        required_only=required_only,
+                        required_edges=required_edges,
+                        include_scope_witness=include_scope_witness,
+                        scan_paths=scan_paths,
                     ),
                 )
             else:
@@ -440,6 +466,10 @@ class ContextPacker:
                         counter_state,
                         batch,
                         effective_output,
+                        required_only=required_only,
+                        required_edges=required_edges,
+                        include_scope_witness=include_scope_witness,
+                        scan_paths=scan_paths,
                     ),
                 )
         except ContextScanError:
@@ -494,6 +524,8 @@ class ContextPacker:
             output_tokens=outcome.output_tokens,
             lookup_paths=frozenset(scan_paths) if scan_paths is not None else None,
             read_filter=read_filter,
+            scope_witness=outcome.scope_witness,
+            absent_paths=outcome.absent_paths,
         )
         if batch is not None and self._cache is not None:
             if outcome.result.status == "ready":
@@ -613,6 +645,11 @@ class ContextPacker:
         counter_state: Any,
         batch: Any,
         output_tokens: int,
+        *,
+        required_only: bool = False,
+        required_edges: Sequence[RequiredEdge] = (),
+        include_scope_witness: bool = False,
+        scan_paths: frozenset[str] | None = None,
     ) -> Any:
         if self._rank_observer is not None:
             try:
@@ -629,6 +666,10 @@ class ContextPacker:
             counter_state=counter_state,
             batch=batch,
             output_tokens=output_tokens,
+            required_only=required_only,
+            required_edges=required_edges,
+            include_scope_witness=include_scope_witness,
+            scan_paths=scan_paths,
         )
 
     def _assemble(
@@ -780,6 +821,10 @@ class ContextPacker:
         counter_state: _CounterState,
         batch=None,
         output_tokens: int | None = None,
+        required_only: bool = False,
+        required_edges: Sequence[RequiredEdge] = (),
+        include_scope_witness: bool = False,
+        scan_paths: frozenset[str] | None = None,
     ) -> Composition:
         selected_output = (
             self.packing_config.output_tokens if output_tokens is None else output_tokens
@@ -799,6 +844,17 @@ class ContextPacker:
         omitted: list[PackOmission] = []
         deduplicated = 0
         considered = len(ranked.hits)
+        if (
+            required_only
+            and request.level == "l1"
+            and not self.context_config.dependency_coverage.enabled
+        ):
+            return self._select_failure(
+                request,
+                REASON_DEPENDENCY_UNAVAILABLE,
+                "strict_requires_dependency_coverage",
+                envelope,
+            )
         candidate_by_symbol = {
             candidate.symbol_id: candidate
             for candidate in selected_candidates
@@ -933,6 +989,8 @@ class ContextPacker:
                 counter_state=counter_state,
                 selected_output=selected_output,
                 rows=(),
+                required_edges=required_edges,
+                strict=required_only,
             )
             if closure.failure is not None:
                 return closure.failure
@@ -941,6 +999,64 @@ class ContextPacker:
             dependency_coverage = closure.summary
             dependency_evidence = closure.evidence
             dependency_issues = closure.issues
+
+        witness: tuple[tuple[str, str], ...] = ()
+        absent: tuple[str, ...] = ()
+        if include_scope_witness:
+            snapshots = {item.path: item for item in scan.snapshots}
+            witness_rows: list[tuple[str, str]] = []
+            for path in sorted(snapshots):
+                snapshot = snapshots[path]
+                if not snapshot.raw_revision:
+                    return self._select_failure(
+                        request,
+                        REASON_SOURCE_CHANGED,
+                        "missing_raw_revision",
+                        envelope,
+                    )
+                witness_rows.append((path, snapshot.raw_revision))
+            requested = scan_paths if scan_paths is not None else frozenset()
+            witness = tuple(witness_rows)
+            absent = tuple(sorted(path for path in requested if path not in snapshots))
+
+        if required_only:
+            if request.level == "l1" and not normalized_required:
+                return self._select_failure(
+                    request,
+                    REASON_NO_RELEVANT_SOURCE,
+                    "required_only_empty",
+                    envelope,
+                )
+            rows: list[dict[str, str]] = []
+            map_revision: str | None = None
+            fragments = self._fragments(normalized_required)
+            revisions = self._revisions(fragments, rows, catalog)
+            candidates = tuple(
+                candidate_ref(candidate) for candidate in selected_candidates[:64]
+            )
+            relations = relation_evidence(graph, scan)
+            return self._ready(
+                request,
+                units=tuple(normalized_required),
+                rows=rows,
+                omitted=omitted,
+                assembly=assembly,
+                scan=scan,
+                ranked=ranked,
+                candidates=candidates,
+                relations=relations,
+                map_revision=map_revision,
+                deduplicated=deduplicated,
+                considered=considered,
+                envelope=envelope,
+                fragments=fragments,
+                revisions=revisions,
+                dependency_coverage=dependency_coverage,
+                dependency_evidence=dependency_evidence,
+                dependency_issues=dependency_issues,
+                scope_witness=witness,
+                absent_paths=absent,
+            )
 
         rows: list[dict[str, str]] = []
         map_revision: str | None = None
@@ -1142,6 +1258,8 @@ class ContextPacker:
         dependency_coverage: DependencyCoverageSummary | None = None,
         dependency_evidence: tuple[DependencyEvidenceRow, ...] = (),
         dependency_issues: tuple[DependencyIssueRow, ...] = (),
+        scope_witness: tuple[tuple[str, str], ...] = (),
+        absent_paths: tuple[str, ...] = (),
     ) -> Composition:
         fragments = fragments if fragments is not None else self._fragments(units)
         revisions = (
@@ -1209,6 +1327,8 @@ class ContextPacker:
             model=envelope.model,
             thinking=envelope.thinking,
             output_tokens=envelope.output_tokens,
+            scope_witness=scope_witness,
+            absent_paths=absent_paths,
         )
 
     @dataclass(frozen=True)
@@ -1272,12 +1392,16 @@ class ContextPacker:
         counter_state: _CounterState,
         selected_output: int,
         rows: Sequence[Mapping[str, str]],
+        required_edges: Sequence[RequiredEdge] = (),
+        strict: bool = False,
     ) -> "_DependencyClosure":
         policy = self.context_config.dependency_coverage
         ceiling = self._dependency_token_ceiling(selected_output=selected_output)
         counter = ConservativeByteCounter()
         proof_graph = self._proof_graph(scan)
-        analyzer = DependencyAnalyzer(catalog, proof_graph)
+        analyzer = DependencyAnalyzer(
+            catalog, proof_graph, strict_bindings=strict
+        )
         seed_refs = [
             DependencyRef(
                 path=unit.path,
@@ -1291,7 +1415,11 @@ class ContextPacker:
             (unit.path, unit.digest, unit.start_line, unit.end_line) for unit in seeds
         }
         discovery = analyzer.discover(
-            seed_refs, covered=covered, max_depth=policy.max_depth
+            seed_refs,
+            covered=covered,
+            max_depth=policy.max_depth,
+            retain_dispositions=bool(required_edges) or strict,
+            strict_parameters=strict,
         )
         # Work-cap preventing analysis of a mandatory supported anchor is refusal.
         for issue in discovery.issues:
@@ -1591,6 +1719,68 @@ class ContextPacker:
             counter_state=counter_state,
             revisions=request.editable_revisions,
         )
+        if strict and not required_edges and any(
+            item.relationship == RELATION_IMPORT_DECL and item.target_path is None
+            for item in discovery.dispositions
+        ):
+            incomplete = True
+        if required_edges:
+            edge_failure = self._validate_required_edges(
+                request,
+                required_edges=required_edges,
+                dispositions=discovery.dispositions,
+                final_units=final_units,
+                catalog=catalog,
+                envelope=envelope,
+            )
+            if edge_failure is not None:
+                return self._DependencyClosure(
+                    units=tuple(seeds),
+                    assembly=None,
+                    summary=DependencyCoverageSummary(
+                        enabled=True,
+                        status="refused",
+                        max_depth=policy.max_depth,
+                        max_definitions=policy.max_definitions,
+                        max_tokens=policy.max_tokens,
+                        effective_token_ceiling=ceiling,
+                        definitions_added=definitions_added,
+                        imports_added=imports_added,
+                        charged_tokens=charged_tokens,
+                        coverage_complete=False,
+                    ),
+                    evidence=tuple(evidence),
+                    issues=tuple(issue_rows),
+                    failure=edge_failure,
+                )
+            # Pinned edges define the mandatory closure; unrelated analyzer
+            # uncertainty stays in the issue rows but does not block delivery.
+            incomplete = False
+        elif strict and incomplete:
+            return self._DependencyClosure(
+                units=tuple(seeds),
+                assembly=None,
+                summary=DependencyCoverageSummary(
+                    enabled=True,
+                    status="refused",
+                    max_depth=policy.max_depth,
+                    max_definitions=policy.max_definitions,
+                    max_tokens=policy.max_tokens,
+                    effective_token_ceiling=ceiling,
+                    definitions_added=definitions_added,
+                    imports_added=imports_added,
+                    charged_tokens=charged_tokens,
+                    coverage_complete=False,
+                ),
+                evidence=tuple(evidence),
+                issues=tuple(issue_rows),
+                failure=self._select_failure(
+                    request,
+                    "required_closure_incomplete",
+                    "required_closure_incomplete",
+                    envelope,
+                ),
+            )
         summary = DependencyCoverageSummary(
             enabled=True,
             status="incomplete" if incomplete else "complete",
@@ -1618,6 +1808,100 @@ class ContextPacker:
             evidence=tuple(evidence),
             issues=tuple(issue_rows),
         )
+
+    def _validate_required_edges(
+        self,
+        request: PackRequest,
+        *,
+        required_edges: Sequence[RequiredEdge],
+        dispositions: Sequence[ReferenceDisposition],
+        final_units: Sequence[SourceUnit],
+        catalog: PackingCatalog,
+        envelope: "_EnvelopeView",
+    ) -> Composition | None:
+        """Require every pinned edge to resolve exactly and stay emitted."""
+
+        emitted = {
+            (unit.path, unit.start_line, unit.end_line) for unit in final_units
+        }
+        for edge in required_edges:
+            matches = [
+                item
+                for item in dispositions
+                if item.origin_path == edge.origin_path
+                and item.reference_line == edge.use_line
+                and item.reference_column == edge.use_column
+            ]
+            if not matches:
+                return self._select_failure(
+                    request,
+                    "required_edge_missing",
+                    "required_edge_use_site",
+                    envelope,
+                )
+            if edge.external:
+                external = [
+                    item
+                    for item in matches
+                    if item.relationship == RELATION_IMPORT_DECL
+                    and item.target_path is None
+                    and item.import_path == edge.import_path
+                    and item.import_start_line == edge.import_start_line
+                    and item.import_end_line == edge.import_end_line
+                ]
+                if external:
+                    continue
+                return self._select_failure(
+                    request,
+                    "required_edge_external_unclassified",
+                    "required_edge_external",
+                    envelope,
+                )
+            assert edge.target_path is not None
+            assert edge.target_qualified_name is not None
+            unit, _reason = catalog.symbol_unit(
+                edge.target_path, edge.target_qualified_name, occurrence=None
+            )
+            if unit is None:
+                return self._select_failure(
+                    request,
+                    "required_edge_missing",
+                    "required_edge_target_symbol",
+                    envelope,
+                )
+            internal = [
+                item
+                for item in matches
+                if item.relationship
+                in {
+                    RELATION_IMPORTED_DEF,
+                    RELATION_SAME_FILE,
+                    RELATION_QUALIFIED_MODULE,
+                }
+                and item.target_path == edge.target_path
+                and (item.target_start_line, item.target_end_line)
+                == (unit.start_line, unit.end_line)
+                and item.import_path == edge.import_path
+                and item.import_start_line == edge.import_start_line
+                and item.import_end_line == edge.import_end_line
+            ]
+            if not internal:
+                reason = (
+                    "required_edge_uncertain"
+                    if any(item.relationship == "issue" for item in matches)
+                    else "required_edge_missing"
+                )
+                return self._select_failure(
+                    request, reason, "required_edge_disposition", envelope
+                )
+            if (unit.path, unit.start_line, unit.end_line) not in emitted:
+                return self._select_failure(
+                    request,
+                    "required_edge_not_emitted",
+                    "required_edge_not_emitted",
+                    envelope,
+                )
+        return None
 
     def _optional_dependency_units(
         self,

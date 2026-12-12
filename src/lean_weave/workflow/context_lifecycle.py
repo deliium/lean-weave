@@ -177,14 +177,26 @@ def _task_specification(
     constraints: Sequence[str],
     blockers: Sequence[Mapping[str, object]] = (),
     prerequisite_rows: Sequence[str] = (),
+    feature_acceptance: str = "",
 ) -> str:
-    lines = [
-        "ACTIVE TASK",
-        f"id: {task.id}",
-        f"title: {task.title}",
-        f"description: {task.description or task.title}",
-        "files: " + (", ".join(task.files) or "(none)"),
-    ]
+    lines: list[str] = []
+    if feature_acceptance.strip():
+        lines.extend(
+            [
+                "FEATURE ACCEPTANCE (verbatim)",
+                feature_acceptance,
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            "ACTIVE TASK",
+            f"id: {task.id}",
+            f"title: {task.title}",
+            f"description: {task.description or task.title}",
+            "files: " + (", ".join(task.files) or "(none)"),
+        ]
+    )
     if constraints:
         lines.append("constraints:")
         lines.extend(f"- {item}" for item in constraints)
@@ -600,6 +612,7 @@ class WorkflowContextAdapter:
             constraints=(),
             blockers=blockers,
             prerequisite_rows=prerequisites,
+            feature_acceptance=state.request,
         )
         request = PackRequest(
             task_id=task.id,

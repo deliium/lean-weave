@@ -230,6 +230,52 @@ class FragmentRef(_Model):
         return self
 
 
+class RequiredEdge(_Model):
+    """One pinned, exact use-site dependency edge for strict package compilation.
+
+    ``external`` may only waive a targetless import declaration.  It can never
+    waive a pinned intra-repository target or override a known local resolution.
+    """
+
+    origin_path: str
+    use_line: int = Field(ge=1)
+    use_column: int = Field(ge=0)
+    import_path: str
+    import_start_line: int = Field(ge=1)
+    import_end_line: int = Field(ge=1)
+    target_path: str | None = None
+    target_qualified_name: str | None = None
+    external: bool = False
+
+    @field_validator("origin_path", "import_path", "target_path")
+    @classmethod
+    def validate_paths(cls, value: str | None) -> str | None:
+        return normalize_relative_path(value) if value is not None else None
+
+    @field_validator("target_qualified_name")
+    @classmethod
+    def validate_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip() or any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("target_qualified_name must be a non-empty printable name")
+        return value
+
+    @model_validator(mode="after")
+    def validate_edge(self) -> "RequiredEdge":
+        if self.import_end_line < self.import_start_line:
+            raise ValueError("import_end_line must be >= import_start_line")
+        if self.import_path != self.origin_path:
+            raise ValueError("import_path must match origin_path")
+        if self.external:
+            if self.target_path is not None or self.target_qualified_name is not None:
+                raise ValueError("external edges cannot pin a target")
+        elif not self.target_path or not self.target_qualified_name:
+            raise ValueError("local edges require a target path and qualified name")
+        return self
+
+
+
 class PackedFragment(FragmentRef):
     """A fragment reference plus canonical source and selection reasons."""
 
