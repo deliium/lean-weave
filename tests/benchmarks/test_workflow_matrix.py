@@ -1,6 +1,48 @@
 from __future__ import annotations
 
+import copy
+
+import pytest
+
 from lean_weave.benchmark.runner import run_matrix, run_retrieval_matrix
+
+
+def _reconcile_positive_arm(row):
+    """Cross-check one positive-send arm without a parallel accounting source."""
+
+    evidence = row.evidence
+    sends = evidence["transport_sends"]
+    assert sends is not None and sends > 0, "attempt_mismatch:missing_transport_sends"
+    assert evidence["journal_available"] is True, "attempt_mismatch:journal_unavailable"
+    assert evidence["dispatch"] == "observed", "attempt_mismatch:dispatch_not_observed"
+    assert evidence["unresolved"] == 0, "attempt_mismatch:unresolved_attempt"
+    attempts = evidence["attempts"]
+    assert sends == evidence["reservations"] == len(attempts), "attempt_mismatch:count_mismatch"
+    reservation_ids = [item["reservation_id"] for item in attempts]
+    assert all(reservation_ids), "attempt_mismatch:missing_reservation_id"
+    assert (
+        len(reservation_ids) == len(set(reservation_ids))
+    ), "duplicate_attempt:duplicate_reservation"
+    assert all(
+        item["status"] in {"settled", "failed"} for item in attempts
+    ), "attempt_mismatch:nonterminal_status"
+    for item in attempts:
+        assert (
+            item["input_tokens"] is not None and item["output_tokens"] is not None
+        ), "usage_missing:component"
+        assert (
+            item["total_tokens"] == item["input_tokens"] + item["output_tokens"]
+        ), "usage_conflict:total"
+    assert (
+        sum(item["input_tokens"] for item in attempts) == row.input_tokens
+    ), "usage_conflict:input"
+    assert (
+        sum(item["output_tokens"] for item in attempts) == row.output_tokens
+    ), "usage_conflict:output"
+    assert (
+        sum(item["total_tokens"] for item in attempts) == row.total_tokens
+    ), "usage_conflict:sum"
+    assert evidence["verification_sends"] == 0, "attempt_mismatch:verification_send"
 
 
 def test_matched_workflow_arms_and_repair_history(tmp_path, monkeypatch):
@@ -22,6 +64,77 @@ def test_matched_workflow_arms_and_repair_history(tmp_path, monkeypatch):
     repairs = [row for row in run.rows if row.case_id == "verify_then_repair"]
     assert all(row.workflow_retries == 1 for row in repairs)
     assert all(row.verification_status == "pass" for row in repairs)
+
+
+def test_whole_task_evidence_reconciles_frozen_controls(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    cases = ["bug_fix", "verify_then_repair", "budget_exhaustion", "insufficient_context"]
+    run = run_matrix({"cases": cases, "variants": ["v1", "v2"], "repeats": 1})
+    assert run.incomplete is False
+    assert run.evidence_source == "offline_scripted"
+    scheduled = [
+        (entry["case_id"], entry["variant"], entry["repetition"])
+        for entry in run.spec["schedule"]
+    ]
+    assert scheduled == [(case, variant, 1) for case in cases for variant in ("v1", "v2")]
+    observed = [(row.case_id, row.variant, row.repetition) for row in run.rows]
+    assert sorted(observed) == sorted(scheduled)
+    assert len(set(observed)) == 8
+
+    by_key = {(row.case_id, row.variant): row for row in run.rows}
+    for case_id in ("bug_fix", "verify_then_repair"):
+        for variant in ("v1", "v2"):
+            row = by_key[(case_id, variant)]
+            assert row.status == "success"
+            assert row.correct is True
+            assert row.verification_status == "pass"
+            assert row.verification_blocking is False
+            assert row.oracle_ok is True
+            _reconcile_positive_arm(row)
+
+    repair = by_key[("verify_then_repair", "v1")]
+    verifies = [
+        item
+        for item in repair.evidence["closed_attempts"]
+        if item["stage"] == "verify"
+    ]
+    assert [item["verification_status"] for item in verifies] == ["fail", "pass"]
+    assert [item["verification_blocking"] for item in verifies] == [True, False]
+    assert any(item["stage"] == "retry" for item in repair.evidence["closed_attempts"])
+
+    for variant in ("v1", "v2"):
+        budget = by_key[("budget_exhaustion", variant)]
+        assert budget.expected_negative is True
+        assert budget.correct is True
+        assert budget.status == "budget_exhausted"
+        assert budget.evidence["transport_sends"] == 0
+        assert budget.evidence["attempts"] == []
+        assert budget.evidence["dispatch"] == "no_send"
+        assert budget.input_tokens is None
+        assert budget.output_tokens is None
+        assert budget.total_tokens is None
+
+        refused = by_key[("insufficient_context", variant)]
+        assert refused.correct is True
+        assert refused.status == "failed"
+        assert refused.evidence["transport_sends"] == 1
+        assert refused.evidence["dispatch"] == "observed"
+        assert refused.total_tokens == 14
+        assert refused.verification_status is None
+        assert refused.evidence["verification_sends"] == 0
+        assert refused.evidence["checks_observed"] == 0
+
+    mutated_sends = copy.deepcopy(by_key[("bug_fix", "v1")])
+    mutated_sends.evidence["transport_sends"] = mutated_sends.evidence["transport_sends"] + 1
+    with pytest.raises(AssertionError, match="attempt_mismatch"):
+        _reconcile_positive_arm(mutated_sends)
+
+    duplicated = copy.deepcopy(by_key[("bug_fix", "v1")])
+    duplicated.evidence["attempts"].append(dict(duplicated.evidence["attempts"][0]))
+    duplicated.evidence["reservations"] += 1
+    duplicated.evidence["transport_sends"] += 1
+    with pytest.raises(AssertionError, match="duplicate_attempt"):
+        _reconcile_positive_arm(duplicated)
 
 
 def test_unknown_case_is_rejected_before_execution(tmp_path, monkeypatch):

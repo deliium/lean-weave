@@ -77,6 +77,7 @@ def test_retryable_usage_then_success(tmp_path):
     assert summary.failed_attempts == 1
     assert summary.measured.prompt_tokens == 35
     assert summary.measured.completion_tokens == 12
+    assert summary.measured.total_tokens == 47
     assert summary.budget_charge == 47
 
 
